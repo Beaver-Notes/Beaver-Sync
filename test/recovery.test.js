@@ -40,7 +40,7 @@ async function registerAccount(email) {
   });
   assert.equal(res.statusCode, 201, `register failed: ${res.body}`);
   const body = res.json();
-  return { id: body.user.id, token: body.token, email };
+  return { id: body.user.id, token: body.token, email, emailHash: body.user.emailHash, kdfSalt: body.user.kdfSalt };
 }
 
 function authHeader(token) {
@@ -76,6 +76,15 @@ test('happy: generate recovery code + recover with email+code returns session re
   assert.ok(recBody.token || recBody.sessionToken);
   assert.equal(recBody.requiresPasskeyEnroll, true);
   assert.ok(String(recBody.message).includes('E2E'));
+
+  // RESIDUAL-27: recover must carry the same `user` payload /auth/token sends,
+  // or the client cannot persist the account slot (performSignIn reads user.id).
+  assert.ok(recBody.user, `recover response missing user: ${rec.body}`);
+  assert.equal(recBody.user.id, acc.id);
+  assert.equal(recBody.user.emailHash, acc.emailHash);
+  assert.equal(recBody.user.kdfSalt, acc.kdfSalt);
+  assert.ok(recBody.user.kdfSalt, 'kdfSalt should be set for a registered account');
+  assert.ok('kemPublicKey' in recBody.user);
 
   // consumed-on-use: reuse same code fails
   const reuse = await app.inject({

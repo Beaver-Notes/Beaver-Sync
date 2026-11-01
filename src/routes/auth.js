@@ -346,7 +346,7 @@ async function authRoutes(app) {
     setSessionCookieIfAvailable(app, reply, rawId);
     const { createRefreshToken } = require('../middleware/auth');
     const refreshToken = await createRefreshToken(account.id, rawId, req);
-    return reply.send({ token: rawId, sessionToken: rawId, refreshToken, requiresPasskeyEnroll: true, message: 'Account recovered. Please enroll a new passkey. This restores ACCOUNT access only; E2E data needs vault passphrase.' });
+    return reply.send({ token: rawId, sessionToken: rawId, refreshToken, requiresPasskeyEnroll: true, user: { id: account.id, emailHash: account.emailHmac, kdfSalt: account.kdfSalt, kemPublicKey: account.kemPublicKey || null }, message: 'Account recovered. Please enroll a new passkey. This restores ACCOUNT access only; E2E data needs vault passphrase.' });
   });
 
   await registerSessionRoutes(app);
