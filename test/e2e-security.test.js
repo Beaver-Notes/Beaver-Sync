@@ -128,6 +128,97 @@ test('plural recipients gate: keyless collaborator is rejected with keypair_requ
   assert.equal(res.json().error, 'keypair_required');
 });
 
+// SC-3-07: on a KEYLESS note a viewer must not be able to pre-poison the first
+// envelope (writes are add-only, so the poison row could never be overwritten).
+test('singular recipient gate: viewer cannot provision the first envelope of a keyless note', async () => {
+  const bob = await makeKeypair();
+  const carol = await makeKeypair();
+  await seedAccount('sc7-bob', bob.pk);
+  await seedAccount('sc7-carol', carol.pk);
+  await query(
+    'INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc7-keyless-note', 'alice', 'alice', 'editor', now]
+  );
+  await query(
+    'INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc7-keyless-note', 'sc7-bob', 'alice', 'viewer', now]
+  );
+  await query(
+    'INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc7-keyless-note', 'sc7-carol', 'alice', 'editor', now]
+  );
+  const bobSession = await createSession('sc7-bob', {});
+
+  const res = await post(bobSession, '/collaboration/keys/sc7-keyless-note/recipient', {
+    recipientUserId: 'sc7-carol',
+    wrappedKey: '{"kemCt":"poison","ct":"poison","tag":"poison"}',
+  });
+  assert.equal(res.statusCode, 403);
+  const { rows } = await query('SELECT user_id FROM note_keys WHERE note_id = $1', ['sc7-keyless-note']);
+  assert.equal(rows.length, 0, 'no envelope may be inserted by a viewer');
+
+  // The owner (bootstrap row is role editor) still provisions normally.
+  const ok = await post(aliceSession, '/collaboration/keys/sc7-keyless-note/recipient', {
+    recipientUserId: 'sc7-carol',
+    wrappedKey: '{"kemCt":"real","ct":"real","tag":"real"}',
+  });
+  assert.equal(ok.statusCode, 200);
+  assert.equal(ok.json().stored, true);
+});
+
+// SC-3-10: the bootstrap invitation row IS the note owner's access; deleting it
+// (and its key envelopes with it) locks the owner out of their own note.
+test('invitation delete protects the bootstrap owner row', async () => {
+  const bob = await makeKeypair();
+  const carol = await makeKeypair();
+  await seedAccount('sc10-bob', bob.pk);
+  await seedAccount('sc10-carol', carol.pk);
+  await query(
+    'INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc10-owner-protect-note', 'alice', 'alice', 'editor', now]
+  );
+  await query(
+    'INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc10-owner-protect-note', 'sc10-bob', 'alice', 'editor', now]
+  );
+  await query(
+    'INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc10-owner-protect-note', 'sc10-carol', 'alice', 'viewer', now]
+  );
+  await query(
+    'INSERT INTO note_keys (note_id, user_id, device_id, wrapped_key, created_at) VALUES ($1, $2, $3, $4, $5)',
+    ['sc10-owner-protect-note', 'alice', 'default', 'wrapped-owner', now]
+  );
+  const bobSession = await createSession('sc10-bob', {});
+
+  const del = await app.inject({
+    method: 'DELETE',
+    url: '/collaboration/invite/sc10-owner-protect-note/alice',
+    headers: { authorization: `Bearer ${bobSession}`, 'content-type': 'application/json' },
+  });
+  assert.equal(del.statusCode, 403);
+  assert.equal(del.json().error, 'owner_invitation_protected');
+
+  const ownerRows = await query(
+    'SELECT user_id FROM note_invitations WHERE note_id = $1 AND user_id = $2',
+    ['sc10-owner-protect-note', 'alice']
+  );
+  assert.equal(ownerRows.rows.length, 1, 'the owner invitation row must survive');
+  const ownerKeys = await query(
+    'SELECT user_id FROM note_keys WHERE note_id = $1 AND user_id = $2',
+    ['sc10-owner-protect-note', 'alice']
+  );
+  assert.equal(ownerKeys.rows.length, 1, 'the owner envelopes must survive');
+
+  // The guard is not overbroad: a regular member row is still removable.
+  const normal = await app.inject({
+    method: 'DELETE',
+    url: '/collaboration/invite/sc10-owner-protect-note/sc10-carol',
+    headers: { authorization: `Bearer ${bobSession}`, 'content-type': 'application/json' },
+  });
+  assert.equal(normal.statusCode, 200, `deleting a regular invitee must still work: ${normal.body}`);
+});
+
 test('slug collision: second org create with the same slug returns 409 slug_taken', async () => {
   const payload = {
     nameEncrypted: 'cipher',

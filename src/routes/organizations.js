@@ -252,6 +252,7 @@ async function organizationRoutes(app) {
       return reply.status(400).send({ error: 'validation_error', message: 'wrappedKey is required to add a member.' });
     }
     if (!await requirePaidOrgParticipant(reply, accountId)) return;
+    if (await seatCapReached(reply, req.orgId)) return;
 
     await OrgMember.create({ orgId: req.orgId, accountId, role, createdAt: new Date() });
     await OrgKey.findOneAndUpdate(
@@ -394,6 +395,7 @@ async function organizationRoutes(app) {
       return reply.status(403).send({ error: 'keypair_required', message: 'Set up end-to-end encryption before joining.' });
     }
     if (!await requirePaidOrgParticipant(reply, req.userId)) return;
+    if (await seatCapReached(reply, invite.orgId)) return;
     if (invite.requireApproval) {
       // Approval is tracked per requesting account, so one admin approval never
       // turns the link into an unlimited self-join. A request survives until
@@ -458,6 +460,17 @@ async function organizationRoutes(app) {
     const { plan, seats } = req.body || {};
     const update = {};
 
+    // SC-3-01: seats drive the team quota (100GB + 25GB × seats), so they must
+    // only ever be written by billing. A client-supplied seats value is
+    // rejected outright rather than clamped: silently accepting a smaller
+    // number would still let an owner probe for the paid allowance.
+    if (seats !== undefined) {
+      return reply.status(400).send({
+        error: 'seats_not_client_settable',
+        message: 'Seats are managed by billing and cannot be changed here.',
+      });
+    }
+
     if (plan !== undefined) {
       if (!VALID_PLANS.has(plan)) {
         return reply.status(400).send({ error: 'validation_error', message: 'Invalid plan.' });
@@ -474,16 +487,28 @@ async function organizationRoutes(app) {
       }
       update.plan = plan;
     }
-    if (seats !== undefined) {
-      if (!Number.isInteger(seats) || seats < 1 || seats > 1000) {
-        return reply.status(400).send({ error: 'validation_error', message: 'seats must be an integer between 1 and 1000.' });
-      }
-      update.seats = seats;
-    }
 
     await OrgSubscription.updateOne({ orgId: req.orgId }, { $set: update });
     return reply.send({ updated: true });
   });
+
+  // SC-3-01: seat licensing is not sold through self-serve checkout yet, so
+  // orgs created so far sit on the default seats=1 while carrying real member
+  // counts. The cap only arms once billing has provisioned seats > 1; until a
+  // per-seat checkout exists it stays inert so those orgs keep working.
+  async function seatCapReached(reply, orgId) {
+    const sub = await OrgSubscription.findOne({ orgId }).lean();
+    if (!sub || !Number.isInteger(sub.seats) || sub.seats <= 1) return false;
+    const memberCount = await OrgMember.countDocuments({ orgId });
+    if (memberCount >= sub.seats) {
+      reply.status(403).send({
+        error: 'seat_limit_reached',
+        message: 'All seats included with this organization plan are in use.',
+      });
+      return true;
+    }
+    return false;
+  }
 }
 
 module.exports = organizationRoutes;

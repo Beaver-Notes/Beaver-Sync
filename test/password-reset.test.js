@@ -133,3 +133,78 @@ test('410 gating when LEGACY_AUTH_ENABLED false', async () => {
   assert.equal(r3.statusCode, 410);
   process.env.LEGACY_AUTH_ENABLED = prev;
 });
+
+// SC-3-02: a stolen refresh token must not survive a password reset, and the
+// reset must revoke legacy JWTs issued before it. Round-1: a squatter's
+// passkey credential must die with the reset too, while the account stays
+// usable by the new password.
+test('reset-complete strands refresh tokens and legacy JWTs', async () => {
+  const reg = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json' }, payload: { email: `strand2-${crypto.randomUUID()}@test.example`, password: 'supersecret123' } });
+  assert.equal(reg.statusCode, 201);
+  const refreshToken = reg.json().refreshToken;
+  const accountId = reg.json().user.id;
+
+  // A passkey credential left behind by a squatter (or the user's own device).
+  await query(
+    'INSERT INTO credentials (id, account_id, credential_id, public_key, device_label, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+    ['cred-squat-1', accountId, 'cred-squat-id-1', 'pk-bytes', 'Squatter Device', new Date().toISOString()]
+  );
+
+  const raw = crypto.randomBytes(32).toString('hex');
+  await query('UPDATE accounts SET password_reset_token_hash=$1, password_reset_expires_at=$2 WHERE id=$3',
+    [hashPasswordResetToken(raw), new Date(Date.now() + 3600_000).toISOString(), accountId]);
+
+  const done = await app.inject({ method: 'POST', url: '/auth/password/reset-complete', headers: { 'content-type': 'application/json' }, payload: { token: raw, newPassword: 'newpassword123' } });
+  assert.equal(done.statusCode, 200);
+
+  const jwtRow = await query('SELECT jwt_revoked_at FROM accounts WHERE id=$1', [accountId]);
+  assert.ok(jwtRow.rows[0].jwt_revoked_at, 'legacy JWTs are revoked');
+
+  const refresh = await app.inject({ method: 'POST', url: '/auth/refresh', headers: { 'content-type': 'application/json' }, payload: { refreshToken } });
+  assert.equal(refresh.statusCode, 401, 'a stolen refresh token must not mint a session after reset');
+
+  const credRows = await query('SELECT id FROM credentials WHERE account_id=$1', [accountId]);
+  assert.equal(credRows.rows.length, 0, 'passkey credentials must not survive the reset');
+
+  // The recovering user keeps a working factor: password sign-in on a real
+  // account still works after its credentials are wiped (reset-complete sets a
+  // fresh passwordHash; passkey-only accounts got emailSealed at signup, which
+  // is what made this reset possible at all).
+  const acc = await register(`reset-creds-${crypto.randomUUID()}@test.example`);
+  await query(
+    'INSERT INTO credentials (id, account_id, credential_id, public_key, device_label, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+    ['cred-legit-1', acc.id, 'cred-legit-id-1', 'pk-bytes', 'User Device', new Date().toISOString()]
+  );
+  const raw2 = crypto.randomBytes(32).toString('hex');
+  await query('UPDATE accounts SET password_reset_token_hash=$1, password_reset_expires_at=$2 WHERE id=$3',
+    [hashPasswordResetToken(raw2), new Date(Date.now() + 3600_000).toISOString(), acc.id]);
+  const done2 = await app.inject({ method: 'POST', url: '/auth/password/reset-complete', headers: { 'content-type': 'application/json' }, payload: { token: raw2, newPassword: 'anotherpass123' } });
+  assert.equal(done2.statusCode, 200);
+  const login2 = await app.inject({ method: 'POST', url: '/auth/token', headers: { 'content-type': 'application/json' }, payload: { email: acc.email, password: 'anotherpass123' } });
+  assert.equal(login2.statusCode, 200, 'the account remains usable by password after its credentials are wiped');
+});
+
+// SC-3-02: password change keeps the CURRENT session's refresh family but
+// kills every other one, and revokes legacy JWTs account-wide.
+test('password change spares the current refresh family and strands the rest', async () => {
+  const reg = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json' }, payload: { email: `pwchange-${crypto.randomUUID()}@test.example`, password: 'supersecret123' } });
+  assert.equal(reg.statusCode, 201);
+  const { token, refreshToken, user } = reg.json();
+
+  // A second device: session + its own refresh family.
+  const { createSession, createRefreshToken } = require('../src/middleware/auth');
+  const sess2 = await createSession(user.id, { headers: {} });
+  const refresh2 = await createRefreshToken(user.id, sess2, { headers: {} });
+
+  const changed = await app.inject({ method: 'PATCH', url: '/account/password', headers: auth(token), payload: { currentPassword: 'supersecret123', newPassword: 'newpassword123' } });
+  assert.equal(changed.statusCode, 200);
+
+  const still = await app.inject({ method: 'POST', url: '/auth/refresh', headers: { 'content-type': 'application/json' }, payload: { refreshToken } });
+  assert.equal(still.statusCode, 200, 'the current device keeps its silent re-login');
+
+  const gone = await app.inject({ method: 'POST', url: '/auth/refresh', headers: { 'content-type': 'application/json' }, payload: { refreshToken: refresh2 } });
+  assert.equal(gone.statusCode, 401, 'other devices lose their refresh tokens');
+
+  const jwtRow = await query('SELECT jwt_revoked_at FROM accounts WHERE id=$1', [user.id]);
+  assert.ok(jwtRow.rows[0].jwt_revoked_at, 'legacy JWTs are revoked account-wide');
+});

@@ -605,10 +605,25 @@ async function collaborationRoutes(app) {
 
     // Mirror storeRecipients idempotency: if the note already has any key
     // envelopes, refuse to overwrite so no caller can rotate an existing key.
+    // SC-3-07: the plural route's key-holder gate applies here too — a caller
+    // holding no envelope must never be able to wrap a self-chosen key into
+    // someone's device. On a keyless note the FIRST envelope comes from an
+    // editor (the owner's bootstrap row is role 'editor'), never from a viewer,
+    // so a read-only collaborator cannot pre-poison provisioning.
     let outcome;
-    if (await NoteKey.countDocuments({ noteId }) > 0) {
+    if (await noteHasAnyKey(noteId)) {
+      const { rowCount } = await query(
+        'SELECT 1 FROM note_keys WHERE note_id = $1 AND user_id = $2 LIMIT 1',
+        [noteId, req.userId]
+      );
+      if (rowCount === 0) {
+        return reply.send({ noteId, recipientUserId, stored: false, existing: true, noteHasKey: true });
+      }
       outcome = { existing: true, stored: false };
     } else {
+      if (membership !== true && membership.role !== 'editor') {
+        return reply.status(403).send({ error: 'forbidden', message: 'Only editors can provision the first key envelope for a note.' });
+      }
       await NoteKey.findOneAndUpdate(
         { noteId, userId: recipientUserId },
         { $set: { wrappedKey } },
@@ -883,6 +898,21 @@ async function collaborationRoutes(app) {
     if (!membership) return;
     if (membership !== true && membership.role !== 'editor') {
       return reply.status(403).send({ error: 'forbidden', message: 'Only editors can remove collaborators.' });
+    }
+
+    const target = await NoteInvitation.findOne({ noteId, userId: targetUserId }).lean();
+    if (!target) {
+      return reply.status(404).send({ error: 'not_found', message: 'Invitation not found.' });
+    }
+    // SC-3-10: the row a collaborator minted for themselves at bootstrap
+    // (invitedBy === userId) IS the note owner's membership — deleting it
+    // deletes their key envelopes with it and locks the owner out of their own
+    // note. It can only be removed by transferring the note or deleting it.
+    if (target.invitedBy === targetUserId) {
+      return reply.status(403).send({
+        error: 'owner_invitation_protected',
+        message: 'This invitation row is the note owner’s own access and cannot be removed here.',
+      });
     }
 
     const result = await NoteInvitation.deleteOne({ noteId, userId: targetUserId });

@@ -14,6 +14,21 @@ const { sendSubscriptionReceiptEmail } = require('../email');
 const APP_URL = process.env.APP_URL ?? 'http://localhost:3000';
 const WEBHOOK_BODY_LIMIT_BYTES = parseInt(process.env.WEBHOOK_BODY_LIMIT_BYTES ?? '262144', 10);
 
+// SC-3-06: the audience check alone cannot authenticate a Google Pub/Sub push
+// — any OAuth client minting a token whose audience matches the push endpoint
+// passes it. What actually distinguishes the legitimate push subscription is
+// the service account it was configured with, which Pub/Sub embeds as the
+// token's `email` claim. Pinning it is config-driven; deployments that do not
+// set the variable keep the old (weaker) behavior and log a warning. Read per
+// call so deployments (and tests) can set it without a restart.
+let webhookPinWarned = false;
+function googleWebhookServiceAccounts() {
+  return (process.env.GOOGLE_WEBHOOK_SERVICE_ACCOUNT_EMAILS ?? '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET;
 
@@ -348,6 +363,16 @@ async function webhookRoutes(app) {
       const payload = ticket.getPayload();
       if (payload.iss !== 'pubsub.googleapis.com' && payload.iss !== 'accounts.google.com') {
         return reply.send({ received: true, processed: false });
+      }
+      if (googleWebhookServiceAccounts().length > 0) {
+        const email = String(payload.email ?? '').toLowerCase();
+        if (!payload.email_verified || !googleWebhookServiceAccounts().includes(email)) {
+          app.log.warn({ emailDomain: email.split('@')[1] ?? null }, 'Google webhook token was not minted by a pinned service account');
+          return reply.status(401).send({ received: true, processed: false });
+        }
+      } else if (!webhookPinWarned) {
+        webhookPinWarned = true;
+        app.log.warn('GOOGLE_WEBHOOK_SERVICE_ACCOUNT_EMAILS is not set: the Google webhook accepts any Google-issued token whose audience matches the push endpoint (SC-3-06). Set it to the push subscription service account to pin.');
       }
     } catch (err) {
       app.log.warn({ err }, 'Google Pub/Sub JWT verification failed');

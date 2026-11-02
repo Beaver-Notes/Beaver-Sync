@@ -409,6 +409,33 @@ test('DELETE /yjs/updates removes only the requested keys, not the whole note jo
   assert.equal(wrongNote.json().error, 'malformed_delete_key');
 });
 
+// SC-3-08: the device header is mandatory — omitting it must not authorize
+// deleting another device's unsnapshotted journal rows.
+test('DELETE /yjs/updates without an X-Device-Id header is refused', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const session = await createSession('account-1', { headers: {} });
+  const base = Date.now();
+  const keyA = `no-header-note~~device-a~~${base}~~1.yjs.json`;
+
+  await request(app, session, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: 'no-header-note', updates: [{ key: keyA, data: 'YQ==', deviceId: 'device-a', sequence: 1, ts: base }] }],
+  }, 'device-a');
+
+  const del = await app.inject({
+    method: 'DELETE',
+    url: '/yjs/updates',
+    headers: { authorization: `Bearer ${session}`, 'content-type': 'application/json' },
+    payload: { workspaceId: 'workspace-1', noteId: 'no-header-note', keys: [keyA] },
+  });
+  assert.equal(del.statusCode, 400);
+  assert.equal(del.json().error, 'device_id_required');
+
+  const rows = (await query('SELECT device_id FROM yjs_doc_updates WHERE workspace_id=$1 AND note_id=$2', ['workspace-1', 'no-header-note'])).rows;
+  assert.equal(rows.length, 1, 'nothing was deleted');
+});
+
 // Regression: requireWorkspaceWriter returned the truthy reply object on the
 // role branch, so `if (!await ...) return;` fell through on a 403 and the
 // handler deleted journal rows anyway — a viewer caused silent data loss while

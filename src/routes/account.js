@@ -406,6 +406,16 @@ async function accountRoutes(app) {
     const filter = { accountId: req.userId, revoked: false };
     if (keepHash) filter.idHash = { $ne: keepHash };
     await Session.updateMany(filter, { revoked: true });
+    // SC-3-02: refresh families follow their sessions. The current session's
+    // family survives so this device keeps its silent re-login; every other
+    // family dies. Legacy JWTs are account-wide bearer material with no device
+    // binding, so a password change revokes them everywhere — including the
+    // caller's own legacy token (session-cookie auth keeps this device in).
+    const { RefreshToken } = require('../models');
+    const refreshFilter = { accountId: req.userId, revoked: false };
+    if (keepHash) refreshFilter.sessionIdHash = { $ne: keepHash };
+    await RefreshToken.updateMany(refreshFilter, { $set: { revoked: true } });
+    await Account.updateOne({ _id: req.userId }, { $set: { jwtRevokedAt: new Date() } });
     const deviceInfo = String(req.headers['x-device-label'] ?? req.headers['user-agent'] ?? 'Unknown device').slice(0, 128);
     sendPasswordChangedEmail(app, req.userId, { timestamp: new Date().toISOString(), deviceInfo });
     audit(req, 'password_changed', {});

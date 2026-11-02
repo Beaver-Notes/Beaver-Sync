@@ -274,8 +274,10 @@ async function seedRotationNote() {
   const now = new Date().toISOString();
   for (const uid of [ownerId, keepId, removedId, keylessId]) {
     await query(
-      'INSERT INTO note_invitations (note_id,user_id,invited_by,role,created_at) VALUES ($1,$2,$2,$3,$4)',
-      [noteId, uid, 'editor', now]
+      'INSERT INTO note_invitations (note_id,user_id,invited_by,role,created_at) VALUES ($1,$2,$3,$4,$5)',
+      // The owner's row is the self-minted bootstrap (invited_by = own id);
+      // everyone else was invited BY the owner, matching requireCollaborator.
+      [noteId, uid, uid === ownerId ? uid : ownerId, 'editor', now]
     );
   }
   // owner, keep and removed hold envelopes; keyless deliberately does not.

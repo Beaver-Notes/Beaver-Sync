@@ -9,6 +9,7 @@ const {
 } = require('@simplewebauthn/server');
 
 const { Account, Credential, Subscription, WebAuthnChallenge } = require('../models');
+const mlkem = require('../lib/mlkem');
 const { createSession, createRefreshToken, setSessionCookieIfAvailable, validateSession } = require('../middleware/auth');
 const { createEmailHash } = require('../lib/crypto');
 
@@ -87,28 +88,49 @@ async function passkeyRoutes(app) {
     const emailHash = createEmailHash(email);
     const deviceLabel = String(parsed.data.deviceLabel).slice(0, 128);
 
-    let account = await Account.findOne({ emailHmac: emailHash });
-    let isNewAccount = false;
-    if (!account) {
-      const kdfSalt = require('crypto').randomBytes(32).toString('hex');
-      account = await Account.create({ emailHmac: emailHash, passwordHash: null, kdfSalt });
-      isNewAccount = true;
-    }
-    if (!isNewAccount) {
-      const authed = await isAuthenticatedAs(req, account.id);
-      if (!authed) {
-        app.recordSecurityEvent(req, 'passkey_register_rejected_existing_account', { emailHash });
-        return reply.status(403).send({
-          error: 'forbidden',
-          message: 'An account with this email already exists. Please sign in to add a passkey.',
-        });
-      }
+    // SC-3-04: begin must not bind an account to an email nobody has proven
+    // they control — that is what let an anonymous caller permanently lock a
+    // victim out of /auth/register (409 forever, and no password reset since
+    // emailSealed stays null). The account row is created at complete, after
+    // the WebAuthn ceremony verifies. For an existing account the caller does
+    // not control, the response is the same options shape as the unknown-email
+    // path (no enumeration); complete will refuse it.
+    const account = await Account.findOne({ emailHmac: emailHash });
+    if (account && !(await isAuthenticatedAs(req, account.id))) {
+      app.recordSecurityEvent(req, 'passkey_register_rejected_existing_account', { emailHash });
+      const decoy = await generateRegistrationOptions({
+        rpName: RP_NAME,
+        rpID: RP_ID ?? 'localhost',
+        userID: Buffer.from(require('crypto').randomUUID(), 'utf8'),
+        userName: email,
+        userDisplayName: deviceLabel,
+        attestationType: 'none',
+        authenticatorSelection: {
+          residentKey: 'preferred',
+          userVerification: 'preferred',
+        },
+      });
+      const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+      // Round-1 (review of SC-3-04): the decoy is stored under a namespaced
+      // key, never the account's real emailHmac slot. complete consumes its
+      // challenge with findOneAndDelete({ emailHmac }), so a decoy sharing the
+      // slot could consume (or be consumed instead of) the victim's live
+      // challenge and poison a legitimate ceremony. The namespaced value
+      // cannot collide with a validated email (zod's email grammar has no
+      // ':'), and complete only ever looks up the real key, so decoy rows are
+      // unreachable from it.
+      await WebAuthnChallenge.create({
+        emailHmac: createEmailHash(`passkey-decoy:${email}`),
+        challenge: decoy.challenge,
+        expiresAt,
+      });
+      return reply.send(decoy);
     }
 
     const options = await generateRegistrationOptions({
       rpName: RP_NAME,
       rpID: RP_ID ?? 'localhost',
-      userID: Buffer.from(account.id, 'utf8'),
+      userID: Buffer.from((account?.id ?? require('crypto').randomUUID()), 'utf8'),
       userName: email,
       userDisplayName: deviceLabel,
       attestationType: 'none',
@@ -141,25 +163,18 @@ async function passkeyRoutes(app) {
     }
 
     const account = await Account.findOne({ emailHmac: emailHash });
-    if (!account) {
-      return reply.status(400).send({ error: 'account_not_found', message: 'Beaver Account not found.' });
-    }
 
-    // Existing accounts must be authenticated to add a new credential — prevents takeover.
-    const existingCreds = await Credential.find({ accountId: account.id }).lean();
-    const isBrandNew =
-      existingCreds.length === 0 &&
-      account.createdAt &&
-      Date.now() - new Date(account.createdAt).getTime() < 60_000;
-    if (!isBrandNew) {
-      const authed = await isAuthenticatedAs(req, account.id);
-      if (!authed) {
-        app.recordSecurityEvent(req, 'passkey_register_rejected_existing_account_complete', { emailHash });
-        return reply.status(403).send({
-          error: 'forbidden',
-          message: 'An account with this email already exists. Please sign in to add a passkey.',
-        });
-      }
+    // SC-3-04: existing accounts always require an authenticated caller to add
+    // a credential — takeover protection, unchanged. The old isBrandNew window
+    // (no credentials + account younger than 60s) is gone: accounts are no
+    // longer created at begin, so there is no legitimate unauthenticated
+    // completion path left to support and the window was a squat race.
+    if (account && !(await isAuthenticatedAs(req, account.id))) {
+      app.recordSecurityEvent(req, 'passkey_register_rejected_existing_account_complete', { emailHash });
+      return reply.status(403).send({
+        error: 'forbidden',
+        message: 'An account with this email already exists. Please sign in to add a passkey.',
+      });
     }
 
     let verification;
@@ -183,16 +198,37 @@ async function passkeyRoutes(app) {
     const { credential } = verification.registrationInfo;
     const deviceLabel = String(parsed.data.deviceLabel ?? 'Unknown Device').slice(0, 128);
 
+    let accountId;
+    let kdfSalt;
+    if (!account) {
+      // Pending signup: the account row is only bound now, after the ceremony
+      // verified. The email is sealed the same way /auth/register seals it —
+      // this is what makes a later password reset possible for passkey-only
+      // accounts, closing the "squat with no recovery path" half of SC-3-04.
+      kdfSalt = require('crypto').randomBytes(32).toString('hex');
+      const created = await Account.create({
+        emailHmac: emailHash,
+        passwordHash: null,
+        kdfSalt,
+        emailSealed: await mlkem.encryptMetadata(email),
+        createdAt: new Date(),
+      });
+      accountId = created.id;
+    } else {
+      accountId = account.id;
+      kdfSalt = account.kdfSalt ?? null;
+    }
+
     await Credential.create({
-      accountId: account.id,
+      accountId,
       credentialId: credential.id,
       publicKey: Buffer.from(credential.publicKey).toString('base64url'),
       signCount: credential.counter ?? 0,
       deviceLabel,
     });
 
-    const token = await createSession(account.id, req);
-    const refreshToken = await createRefreshToken(account.id, token, req);
+    const token = await createSession(accountId, req);
+    const refreshToken = await createRefreshToken(accountId, token, req);
 
     return reply.status(201).send({
       // `token` is what the desktop client reads (`performSignIn`); `sessionToken`
@@ -201,9 +237,9 @@ async function passkeyRoutes(app) {
       sessionToken: token,
       refreshToken,
       user: {
-        id: account.id,
-        emailHash: account.emailHmac,
-        kdfSalt: account.kdfSalt,
+        id: accountId,
+        emailHash,
+        kdfSalt,
       },
     });
   });
@@ -225,7 +261,15 @@ async function passkeyRoutes(app) {
         allowCredentials: [],
       });
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-      await WebAuthnChallenge.create({ emailHmac: emailHash, challenge: decoy.challenge, expiresAt });
+      // Round-1: same namespacing as the register decoy — this row shares the
+      // slot a victim's legitimate passkey SIGNUP would use for the same
+      // unknown email, so it must never be consumable by login/complete
+      // (whose miss keeps the identical 401 invalid-credentials shape).
+      await WebAuthnChallenge.create({
+        emailHmac: createEmailHash(`passkey-decoy:${email}`),
+        challenge: decoy.challenge,
+        expiresAt,
+      });
       return reply.send(decoy);
     }
 

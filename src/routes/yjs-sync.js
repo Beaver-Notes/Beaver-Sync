@@ -482,18 +482,23 @@ async function yjsSyncRoutes(app) {
     const { workspaceId, noteId, keys } = parsed.data;
     if (!await requireWorkspaceWriter(req, reply, workspaceId)) return;
 
-    // Delete exactly the journal rows named by `keys`, never the whole note.
-    // A blank `keys` array is rejected by the schema, so a compaction caller
-    // cannot accidentally wipe other devices' unsnapshotted updates.
+    // Deletes exactly the journal rows named by `keys` (a blank array is
+    // rejected by the schema, so a compaction caller cannot wipe the whole
+    // note), and only the caller's own device's rows.
+    // SC-3-08: the X-Device-Id header is mandatory here. With it optional, any
+    // editor could omit it and delete another device's unsnapshotted journal
+    // rows; requiring it scopes deletes to the caller's own device.
     const headerDeviceId = req.headers['x-device-id'];
-    const hasHeaderDevice = typeof headerDeviceId === 'string' && DEVICE_ID_PATTERN.test(headerDeviceId);
+    if (typeof headerDeviceId !== 'string' || !DEVICE_ID_PATTERN.test(headerDeviceId)) {
+      return reply.status(400).send({ error: 'device_id_required', message: 'A valid X-Device-Id header is required to delete journal rows.' });
+    }
     const rows = [];
     for (const key of keys) {
       const match = SYNC_KEY_PATTERN.exec(key);
       if (!match || match[1] !== noteId) {
         return reply.status(400).send({ error: 'malformed_delete_key' });
       }
-      if (hasHeaderDevice && match[2] !== headerDeviceId) {
+      if (match[2] !== headerDeviceId) {
         return reply.status(403).send({ error: 'device_id_mismatch' });
       }
       rows.push({ deviceId: match[2], clock: Number(match[4]) });

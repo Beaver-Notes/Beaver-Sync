@@ -206,3 +206,82 @@ test('a legitimate ownership transfer promotes the target and demotes the previo
   )).rows[0].c;
   assert.equal(ownerCount, 1, 'exactly one owner after transfer');
 });
+
+// SC-3-01: seats drive the team quota (100GB + 25GB × seats), so only billing
+// may write them. A client-supplied seats value is rejected outright.
+test('PATCH subscription rejects client-supplied seats', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const owner = await makeAccount('orgseats-owner');
+  await seedOrgWithMembers('org-seats-patch', owner);
+  await query(
+    'INSERT INTO org_subscriptions (id, org_id, plan, status, seats, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+    [`sub-org-seats-patch`, 'org-seats-patch', 'team', 'active', 1, new Date().toISOString()]
+  );
+
+  const ownerHeaders = await authHeaders(owner);
+  for (const seats of [50, 1, 0, 1000]) {
+    const res = await inject(app, ownerHeaders, 'PATCH', '/organizations/org-seats-patch/subscription', { seats });
+    assert.equal(res.statusCode, 400, `seats=${seats} must be rejected: ${res.body}`);
+    assert.equal(res.json().error, 'seats_not_client_settable');
+  }
+
+  const row = (await query('SELECT seats FROM org_subscriptions WHERE org_id=$1', ['org-seats-patch'])).rows[0];
+  assert.equal(row.seats, 1, 'seats must be unchanged in the database');
+});
+
+// SC-3-01: members may not exceed the provisioned seat count. The cap only
+// arms when billing has provisioned seats > 1 — orgs still sitting on the
+// default seats=1 keep working (no per-seat checkout exists yet).
+test('member add respects the provisioned seat count', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const owner = await makeAccount('orgcap-owner');
+  const member1 = await makeAccount('orgcap-m1');
+  const member2 = await makeAccount('orgcap-m2');
+  const member3 = await makeAccount('orgcap-m3');
+  await seedOrgWithMembers('org-cap', owner, [{ accountId: member1, role: 'member' }]);
+  await query(
+    'INSERT INTO org_subscriptions (id, org_id, plan, status, seats, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+    ['sub-org-cap', 'org-cap', 'team', 'active', 2, new Date().toISOString()]
+  );
+  for (const id of [member2, member3]) {
+    await query('UPDATE accounts SET kem_public_key=$1 WHERE id=$2', ['pub-key', id]);
+    await query(
+      'INSERT INTO subscriptions (id, account_id, plan, status, storage_quota_bytes, storage_used_bytes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+      [`sub-${id}`, id, 'starter', 'active', 1000, 0, new Date().toISOString()]
+    );
+  }
+
+  const ownerHeaders = await authHeaders(owner);
+  // 2 seats, 2 members already: the next add is over the cap.
+  const capped = await inject(app, ownerHeaders, 'POST', '/organizations/org-cap/members', { accountId: member2, role: 'member', wrappedKey: 'wk' });
+  assert.equal(capped.statusCode, 403, `expected 403, got ${capped.statusCode}: ${capped.body}`);
+  assert.equal(capped.json().error, 'seat_limit_reached');
+  const count = (await query('SELECT COUNT(*)::int AS c FROM org_members WHERE org_id=$1', ['org-cap'])).rows[0].c;
+  assert.equal(count, 2, 'no member row was created');
+});
+
+test('member add stays open while seats is the untouched default (1)', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const owner = await makeAccount('orginert-owner');
+  const newcomer = await makeAccount('orginert-new');
+  await seedOrgWithMembers('org-inert', owner);
+  await query(
+    'INSERT INTO org_subscriptions (id, org_id, plan, status, seats, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+    ['sub-org-inert', 'org-inert', 'team', 'active', 1, new Date().toISOString()]
+  );
+  await query('UPDATE accounts SET kem_public_key=$1 WHERE id=$2', ['pub-key', newcomer]);
+  await query(
+    'INSERT INTO subscriptions (id, account_id, plan, status, storage_quota_bytes, storage_used_bytes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)',
+    [`sub-${newcomer}`, newcomer, 'starter', 'active', 1000, 0, new Date().toISOString()]
+  );
+
+  const ownerHeaders = await authHeaders(owner);
+  const res = await inject(app, ownerHeaders, 'POST', '/organizations/org-inert/members', { accountId: newcomer, role: 'member', wrappedKey: 'wk' });
+  assert.equal(res.statusCode, 201, `unprovisioned seats must not cap member adds: ${res.body}`);
+});

@@ -75,8 +75,14 @@ test('verifyLicense timing-safe and rejects tampered payload/signature', () => {
     const res = lic.verifyLicense(key);
     assert.equal(res.valid, true);
 
-    // tampered signature: flip last char
-    const tamperedSig = key.slice(0, -1) + (key.slice(-1) === 'A' ? 'B' : 'A');
+    // tampered signature: flip the signature's FIRST character — that is
+    // always a full 6-bit group. The previous last-char flip was date-flaky:
+    // the 43-char base64url form of a 32-byte HMAC has 2 discarded padding
+    // bits in its final character, so on some days the flip only touched
+    // padding, the decoded signature was unchanged and the tampered key
+    // verified as valid.
+    const [payloadB64Raw, sigB64Raw] = key.slice(2).split('.');
+    const tamperedSig = `BL${payloadB64Raw}.${sigB64Raw[0] === 'A' ? 'B' : 'A'}${sigB64Raw.slice(1)}`;
     assert.equal(lic.verifyLicense(tamperedSig).valid, false);
     assert.equal(lic.verifyLicense(tamperedSig).reason, 'bad_signature');
 

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const bcrypt = require('bcrypt');
 
 const repoRoot = path.resolve(__dirname, '..');
@@ -64,6 +65,12 @@ const originalMethods = {
   RefreshToken: {
     create: models.RefreshToken.create,
   },
+  WorkspaceMember: {
+    findOne: models.WorkspaceMember.findOne,
+  },
+  NoteInvitation: {
+    findOne: models.NoteInvitation.findOne,
+  },
   r2: {
     put: r2.put,
     get: r2.get,
@@ -117,6 +124,8 @@ function resetStubs() {
   models.Session.updateOne = async () => ({ modifiedCount: 1 });
   models.Session.find = () => chain([]);
   models.RefreshToken.create = async (data) => ({ id: 'refresh-id', ...data });
+  models.WorkspaceMember.findOne = () => chain(null);
+  models.NoteInvitation.findOne = () => chain(null);
 
   r2.put = async () => {};
   r2.get = async () => null;
@@ -143,6 +152,8 @@ test.after(() => {
   Object.assign(models.Device, originalMethods.Device);
   Object.assign(models.Session, originalMethods.Session);
   Object.assign(models.RefreshToken, originalMethods.RefreshToken);
+  Object.assign(models.WorkspaceMember, originalMethods.WorkspaceMember);
+  Object.assign(models.NoteInvitation, originalMethods.NoteInvitation);
   Object.assign(r2, originalMethods.r2);
   return close();
 });
@@ -300,4 +311,76 @@ test('signed download URLs stay tenant-scoped and use short-lived expiry', async
   assert.equal(body.expiresInSeconds, 300);
   assert.equal(presignArgs.key, 'user-a/assets/file-1');
   assert.equal(presignArgs.expiresInSeconds, 300);
+});
+
+// SC-3-03: shared objects may only be deleted by owner/editor workspace roles.
+// A viewer (or a note-only invitee, who is not a member at all) previously
+// resolved and deleted the shared object — destroying the whole workspace's
+// attachment and debiting its ledger.
+test('DELETE /assets/:key requires owner/editor for shared objects', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  // New-scheme key: assets--<ws>--<note>--<43-char base64url hash>.
+  const hash = crypto.randomBytes(32).toString('base64url');
+  const assetKey = `assets--ws-1--note-1--${hash}`;
+  const sharedStoreKey = `ws-assets/ws-1/${assetKey}`;
+  let deleted = null;
+  r2.stat = async (key) => (key === sharedStoreKey ? { sizeBytes: 123 } : null);
+  r2.del = async (key) => { deleted = key; };
+
+  const auth = { authorization: `Bearer ${signToken('user-a')}` };
+
+  // Viewer: can locate the shared copy, must not delete it.
+  models.WorkspaceMember.findOne = ({ workspaceId, accountId }) => chain(
+    workspaceId === 'ws-1' && accountId === 'user-a'
+      ? { workspaceId: 'ws-1', accountId: 'user-a', role: 'viewer' }
+      : null
+  );
+  const viewerDel = await app.inject({ method: 'DELETE', url: `/assets/${encodeURIComponent(assetKey)}`, headers: auth });
+  assert.equal(viewerDel.statusCode, 403);
+  assert.equal(deleted, null);
+
+  // Editor: the shared copy is deletable.
+  models.WorkspaceMember.findOne = () => chain({ workspaceId: 'ws-1', accountId: 'user-a', role: 'editor' });
+  const editorDel = await app.inject({ method: 'DELETE', url: `/assets/${encodeURIComponent(assetKey)}`, headers: auth });
+  assert.equal(editorDel.statusCode, 200);
+  assert.equal(deleted, sharedStoreKey);
+});
+
+test('DELETE /assets/:key refuses a note-only invitee deleting the inviter’s private copy', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  const hash = crypto.randomBytes(32).toString('base64url');
+  const assetKey = `assets--ws-1--note-1--${hash}`;
+  const sharedStoreKey = `ws-assets/ws-1/${assetKey}`;
+  const inviterKey = `user-b/assets/${assetKey}`;
+  let deleted = null;
+  // Shared copy missing (pre-shared-store object), inviter's private copy present.
+  r2.stat = async (key) => (key === inviterKey ? { sizeBytes: 123 } : null);
+  r2.del = async (key) => { deleted = key; };
+
+  models.WorkspaceMember.findOne = () => chain(null); // not a workspace member
+  models.NoteInvitation.findOne = () => chain({
+    noteId: 'note-1', userId: 'user-a', invited_by: 'user-b', workspace_id: 'ws-1',
+  });
+
+  const res = await app.inject({
+    method: 'DELETE',
+    url: `/assets/${encodeURIComponent(assetKey)}`,
+    headers: { authorization: `Bearer ${signToken('user-a')}` },
+  });
+  assert.equal(res.statusCode, 403, 'read access through an invitation must not confer delete');
+  assert.equal(deleted, null);
+
+  // Sanity: the same caller CAN delete a copy that lives in their own prefix.
+  r2.stat = async (key) => (key === `user-a/assets/${assetKey}` ? { sizeBytes: 5 } : null);
+  const own = await app.inject({
+    method: 'DELETE',
+    url: `/assets/${encodeURIComponent(assetKey)}`,
+    headers: { authorization: `Bearer ${signToken('user-a')}` },
+  });
+  assert.equal(own.statusCode, 200);
+  assert.equal(deleted, `user-a/assets/${assetKey}`);
 });

@@ -29,6 +29,7 @@ let oidcUserInfoVerified = true;
 let oidcCallbackShouldFail = false;
 let capturedCodeVerifier = null;
 let capturedCodeChallenge = null;
+let oidcDiscoveryCalls = [];
 
 Module._load = function (request, parent, isMain) {
   if (request === '@node-saml/node-saml') {
@@ -43,27 +44,43 @@ Module._load = function (request, parent, isMain) {
     return { SAML: FakeSAML, generateServiceProviderMetadata: () => '<xml>metadata</xml>' };
   }
   if (request === 'openid-client') {
-    class FakeClient {
-      constructor(opts) { this.opts = opts; }
-      authorizationUrl(params) {
-        capturedCodeChallenge = params.code_challenge;
-        return `https://oidc.example.com/auth?state=${params.state}&code_challenge=${params.code_challenge}`;
-      }
-      async callback(_url, params, opts) {
-        capturedCodeVerifier = opts.code_verifier;
-        if (oidcCallbackShouldFail) throw new Error('token exchange failed');
-        // verify PKCE: challenge must be S256(verifier)
-        const expected = crypto.createHash('sha256').update(opts.code_verifier).digest('base64url');
-        if (expected !== capturedCodeChallenge) throw new Error('PKCE mismatch');
-        if (!params.code || params.code === 'bad-code') throw new Error('bad code');
-        return { access_token: 'fake' };
-      }
-      async userinfo() {
-        return { email: oidcUserInfoEmail, email_verified: oidcUserInfoVerified };
-      }
+    // Mock the v6 API surface sso.js uses: discovery → Configuration, then
+    // buildAuthorizationUrl / authorizationCodeGrant / fetchUserInfo.
+    async function discovery(server, clientId, metadata, clientAuth, options) {
+      oidcDiscoveryCalls.push(String(server));
+      return { __mockConfig: true, server: String(server) };
     }
-    const FakeIssuer = { discover: async (url) => ({ Client: FakeClient, issuer: url }) };
-    return { Issuer: FakeIssuer };
+    function buildAuthorizationUrl(config, params) {
+      capturedCodeChallenge = params.code_challenge;
+      const url = new URL('https://oidc.example.com/auth');
+      url.searchParams.set('state', params.state);
+      url.searchParams.set('code_challenge', params.code_challenge);
+      return url;
+    }
+    async function authorizationCodeGrant(config, currentUrl, checks) {
+      capturedCodeVerifier = checks.pkceCodeVerifier;
+      if (oidcCallbackShouldFail) throw new Error('token exchange failed');
+      // verify PKCE: challenge must be S256(verifier)
+      const expected = crypto.createHash('sha256').update(checks.pkceCodeVerifier).digest('base64url');
+      if (expected !== capturedCodeChallenge) throw new Error('PKCE mismatch');
+      const code = currentUrl.searchParams.get('code');
+      if (!code || code === 'bad-code') throw new Error('bad code');
+      if (checks.expectedState !== currentUrl.searchParams.get('state')) throw new Error('state mismatch');
+      return { access_token: 'fake' };
+    }
+    async function fetchUserInfo() {
+      return { email: oidcUserInfoEmail, email_verified: oidcUserInfoVerified };
+    }
+    return {
+      discovery,
+      buildAuthorizationUrl,
+      authorizationCodeGrant,
+      fetchUserInfo,
+      ClientSecretBasic: Symbol('client-secret-basic'),
+      skipSubjectCheck: Symbol('skip-subject-check'),
+      customFetch: Symbol('custom-fetch'),
+      allowInsecureRequests: () => {},
+    };
   }
   return originalLoad.apply(this, arguments);
 };
@@ -226,6 +243,7 @@ test('oidc: happy flow with PKCE and JIT', async (t) => {
   await createSsoConfig({ workspaceId: wsId, slug, protocol: 'oidc', allowedEmailDomains: 'example.com' });
   const login = await app.inject({ method: 'GET', url: `/auth/sso/${slug}/login` });
   assert.equal(login.statusCode, 301);
+  assert.ok(oidcDiscoveryCalls.includes('https://oidc.example.com/'), 'discovery runs against the configured issuer');
   const loc = login.headers.location;
   assert.match(loc, /oidc\.example\.com/);
   const state = new URL(loc).searchParams.get('state');

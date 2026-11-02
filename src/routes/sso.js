@@ -1,9 +1,12 @@
 'use strict';
 
 const crypto = require('crypto');
-const net = require('net');
 const { SAML, generateServiceProviderMetadata } = require('@node-saml/node-saml');
-const { Issuer } = require('openid-client');
+const {
+  discovery, buildAuthorizationUrl, authorizationCodeGrant, fetchUserInfo,
+  ClientSecretBasic, skipSubjectCheck, customFetch,
+} = require('openid-client');
+const { guardedFetch } = require('../lib/ssrf');
 const { SsoConfig, SsoOidcState, Account } = require('../models');
 const mlkem = require('../lib/mlkem');
 const { createEmailHash } = require('../lib/crypto');
@@ -12,7 +15,6 @@ const { isEnterpriseMode } = require('../lib/license');
 
 const APP_URL = process.env.APP_URL ?? 'http://localhost:3000';
 const SSO_STATE_TTL_MS = 10 * 60 * 1000;
-const OIDC_ISSUER_CACHE_TTL_MS = 60 * 60 * 1000;
 
 // One-time exchange codes reuse the ws_tickets table (hash PK + TTL); the
 // completion page swaps ?code= for a session via POST /sso/exchange so tokens
@@ -29,43 +31,42 @@ async function issueExchangeCode(accountId) {
   return code;
 }
 
-// OIDC discovery does a network fetch of the well-known document; cache it per
-// issuer so logins don't pay a round-trip on every request.
-const oidcIssuerCache = new Map();
+// SC-3-05: OIDC discovery and every subsequent provider request run through a
+// fetch that resolves the target host itself and refuses private/link-local/
+// loopback addresses (src/lib/ssrf.js). A literal-hostname blocklist is not
+// enough: a public DNS name that rebinds to 169.254.169.254 passes it.
+const oidcConfigCache = new Map();
+const OIDC_ISSUER_CACHE_TTL_MS = 60 * 60 * 1000;
 
-function isBlockedOidcHost(hostname) {
-  const h = String(hostname || '').toLowerCase().trim();
-  if (!h) return true;
-  if (h === 'localhost' || h === '::1' || h === '0.0.0.0') return true;
-  if (net.isIP(h)) {
-    if (net.isIP(h) === 4) {
-      if (h.startsWith('127.') || h.startsWith('0.')) return true;
-      if (h.startsWith('10.')) return true;
-      if (h.startsWith('192.168.')) return true;
-      if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
-      if (h.startsWith('169.254.')) return true;
-    } else if (h === '::1' || h === '::ffff:127.0.0.1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-    return false;
-  }
-  if (h === 'metadata.google.internal' || h.endsWith('.internal')) return true;
-  return false;
-}
+async function getOidcConfiguration(issuerUrl, clientId, clientSecret) {
+  const secretDigest = crypto.createHash('sha256').update(String(clientSecret ?? '')).digest('hex');
+  const cacheKey = `${issuerUrl}|${clientId}|${secretDigest}`;
+  const cached = oidcConfigCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < OIDC_ISSUER_CACHE_TTL_MS) return cached.config;
 
-async function discoverOidcIssuer(issuerUrl) {
   let parsed;
   try { parsed = new URL(issuerUrl); } catch { throw Object.assign(new Error('Invalid OIDC issuer URL'), { statusCode: 400 }); }
   const isLoopback = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1';
   const allowHttpLoopback = process.env.NODE_ENV !== 'production' && isLoopback;
   if (parsed.protocol !== 'https:' && !(allowHttpLoopback && parsed.protocol === 'http:')) throw Object.assign(new Error('OIDC issuer must use https'), { statusCode: 400 });
-  if (isBlockedOidcHost(parsed.hostname)) {
-    const exemptLoopback = allowHttpLoopback && parsed.protocol === 'http:' && isLoopback;
-    if (!exemptLoopback) throw Object.assign(new Error('OIDC issuer host not allowed'), { statusCode: 400 });
+  if (isLoopback && !allowHttpLoopback) throw Object.assign(new Error('OIDC issuer host not allowed'), { statusCode: 400 });
+  // Resolved-IP validation happens inside guardedFetch on every request, so a
+  // name that rebinds after this call still fails closed.
+
+  const options = {
+    timeout: 10,
+    [customFetch]: guardedFetch,
+  };
+  const execute = [];
+  if (allowHttpLoopback) {
+    const { allowInsecureRequests } = require('openid-client');
+    execute.push(allowInsecureRequests);
   }
-  const cached = oidcIssuerCache.get(issuerUrl);
-  if (cached && Date.now() - cached.at < OIDC_ISSUER_CACHE_TTL_MS) return cached.issuer;
-  const issuer = await Issuer.discover(issuerUrl);
-  oidcIssuerCache.set(issuerUrl, { issuer, at: Date.now() });
-  return issuer;
+  if (execute.length > 0) options.execute = execute;
+
+  const config = await discovery(parsed, clientId, String(clientSecret ?? ''), ClientSecretBasic, options);
+  oidcConfigCache.set(cacheKey, { config, at: Date.now() });
+  return config;
 }
 
 function safeRedirectTarget(value, fallback) {
@@ -193,13 +194,7 @@ async function ssoRoutes(app) {
     const config = await decryptConfig(raw);
 
     if (config.protocol === 'oidc') {
-      const issuer = await discoverOidcIssuer(config.oidcIssuer);
-      const client = new issuer.Client({
-        client_id: config.oidcClientId,
-        client_secret: config.oidcClientSecret,
-        redirect_uris: [`${APP_URL}/auth/sso/${config.slug}/oidc/callback`],
-        response_types: ['code'],
-      });
+      const oidcConfig = await getOidcConfiguration(config.oidcIssuer, config.oidcClientId, config.oidcClientSecret);
 
       const codeVerifier = crypto.randomBytes(32).toString('base64url');
       const state = crypto.randomBytes(16).toString('hex');
@@ -211,14 +206,16 @@ async function ssoRoutes(app) {
         createdAt: new Date(),
       });
 
-      const url = client.authorizationUrl({
+      const redirectUri = `${APP_URL}/auth/sso/${config.slug}/oidc/callback`;
+      const url = buildAuthorizationUrl(oidcConfig, {
+        redirect_uri: redirectUri,
         scope: 'openid email profile',
         state,
         code_challenge_method: 'S256',
         code_challenge: crypto.createHash('sha256').update(codeVerifier).digest('base64url'),
       });
 
-      return reply.code(301).redirect(url);
+      return reply.code(301).redirect(url.href);
     }
 
     const saml = buildSamlInstance(config);
@@ -277,27 +274,27 @@ async function ssoRoutes(app) {
       return reply.status(400).send({ error: 'state_expired' });
     }
 
-    const issuer = await discoverOidcIssuer(config.oidcIssuer);
-    const client = new issuer.Client({
-      client_id: config.oidcClientId,
-      client_secret: config.oidcClientSecret,
-      redirect_uris: [`${APP_URL}/auth/sso/${config.slug}/oidc/callback`],
-      response_types: ['code'],
-    });
+    const oidcConfig = await getOidcConfiguration(config.oidcIssuer, config.oidcClientId, config.oidcClientSecret);
+
+    const callbackUrl = new URL(`${APP_URL}/auth/sso/${config.slug}/oidc/callback`);
+    for (const key of ['code', 'state', 'iss']) {
+      if (req.query[key] != null) callbackUrl.searchParams.set(key, String(req.query[key]));
+    }
 
     let tokenSet;
     try {
-      tokenSet = await client.callback(
-        `${APP_URL}/auth/sso/${config.slug}/oidc/callback`,
-        { code: req.query.code, state: req.query.state },
-        { code_verifier: stateRow.codeVerifier }
-      );
+      // expectedState + pkceCodeVerifier are verified by the library; the state
+      // row was already consumed atomically above.
+      tokenSet = await authorizationCodeGrant(oidcConfig, callbackUrl, {
+        expectedState: state,
+        pkceCodeVerifier: stateRow.codeVerifier,
+      });
     } catch (err) {
       app.log.warn({ err, slug: config.slug }, 'OIDC callback failed');
       return reply.status(401).send({ error: 'oidc_callback_failed', message: 'OIDC token exchange failed.' });
     }
 
-    const userinfo = await client.userinfo(tokenSet);
+    const userinfo = await fetchUserInfo(oidcConfig, tokenSet.access_token, skipSubjectCheck);
     const email = userinfo.email;
     if (!email) {
       return reply.status(400).send({ error: 'email_required', message: 'OIDC provider did not return an email address.' });

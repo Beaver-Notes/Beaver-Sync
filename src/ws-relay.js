@@ -21,6 +21,15 @@ const { startSyncNotificationListener, stopSyncNotificationListener } = require(
 const WS_RELAY_PORT = parseInt(process.env.WS_RELAY_PORT ?? '8080', 10);
 let redisRelay = null;
 
+// SC-3-09: without a payload cap `ws` defaults to ~100 MiB per message, and
+// without an input budget an authenticated member can pump unbounded bytes
+// that every peer and every Redis subscriber re-receives. Frames are encrypted
+// Yjs updates; 2 MiB per frame and ~64 MiB per rolling minute are far above
+// any legitimate sync burst.
+const WS_RELAY_MAX_PAYLOAD_BYTES = parseInt(process.env.WS_RELAY_MAX_PAYLOAD_BYTES ?? String(2 * 1024 * 1024), 10);
+const WS_RELAY_MAX_BYTES_PER_MINUTE = parseInt(process.env.WS_RELAY_MAX_BYTES_PER_MINUTE ?? String(64 * 1024 * 1024), 10);
+const WS_RELAY_RATE_WINDOW_MS = 60_000;
+
 // encrypted-websocket.js: MAGIC(2) || IV(12) || AES-256-GCM
 const ENCRYPTED_FRAME_MAGIC = [0xe7, 0x11];
 
@@ -162,6 +171,14 @@ function handleUpgrade(req, socket, head) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.isAlive = true;
         ws.on('pong', () => { ws.isAlive = true; });
+        // SC-3-09: without an error listener, a maxPayload violation (or any
+        // protocol error) surfaces as an uncaught 'error' event and the relay's
+        // fatal uncaughtException handler kills the whole process. Terminate
+        // the offending socket instead.
+        ws.on('error', (err) => {
+          console.warn(`[ws-relay] socket error in ${documentName}: ${err.message}`);
+          try { ws.terminate(); } catch {}
+        });
 
         const ctx = {
           userId,
@@ -206,9 +223,26 @@ function handleConnection(ws, documentName, ctx) {
   // cannot declare 'awareness' once and then stream sync frames under it.
   let pendingKind = null;
 
+  // SC-3-09: per-connection input budget over a rolling minute. Exceeding it
+  // terminates the socket — a flood cannot be reasoned with, only cut.
+  let windowStart = Date.now();
+  let windowBytes = 0;
+
   // `ws` hands inbound text over as a Buffer, so isBinary is the only reliable
   // discriminator here; testing the payload type would never match.
   ws.on('message', (rawData, isBinary) => {
+    const now = Date.now();
+    if (now - windowStart >= WS_RELAY_RATE_WINDOW_MS) {
+      windowStart = now;
+      windowBytes = 0;
+    }
+    windowBytes += rawData.length;
+    if (windowBytes > WS_RELAY_MAX_BYTES_PER_MINUTE) {
+      console.warn(`[ws-relay] terminated connection in ${documentName}: byte budget exceeded (${windowBytes} bytes in ${now - windowStart}ms)`);
+      ws.terminate();
+      return;
+    }
+
     if (!isBinary) {
       const kind = readFrameKind(rawData.toString());
       if (kind) pendingKind = kind;
@@ -260,7 +294,7 @@ async function startWsRelay() {
     res.end(JSON.stringify({ status: 'ok', timestamp: new Date().toISOString() }));
   });
 
-  wss = new WebSocketServer({ noServer: true });
+  wss = new WebSocketServer({ noServer: true, maxPayload: WS_RELAY_MAX_PAYLOAD_BYTES });
   _httpServer = server;
   _heartbeatInterval = setInterval(() => {
     wss.clients.forEach((ws) => {

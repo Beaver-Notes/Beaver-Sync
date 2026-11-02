@@ -99,6 +99,11 @@ async function registerSessionRoutes(app) {
     session.revoked = true;
     await session.save();
 
+    // SC-3-02: the deleted session's refresh family must die with it, or the
+    // removed device could mint itself a fresh session via /auth/refresh.
+    const { RefreshToken } = require('../models');
+    await RefreshToken.updateMany({ sessionIdHash, revoked: false }, { $set: { revoked: true } });
+
     app.recordSecurityEvent(req, 'session_revoked', { targetSession: sessionIdHash });
     return reply.send({ revoked: true });
   });
@@ -139,6 +144,13 @@ async function registerSessionRoutes(app) {
     }
 
     const result = await Session.updateMany(filter, { $set: { revoked: true } });
+
+    // SC-3-02: each revoked session's refresh family dies with it (the kept
+    // session's family survives so the current device stays signed in).
+    const { RefreshToken } = require('../models');
+    const refreshFilter = { accountId: req.userId, revoked: false };
+    if (keepIdHash) refreshFilter.sessionIdHash = { $ne: keepIdHash };
+    await RefreshToken.updateMany(refreshFilter, { $set: { revoked: true } });
 
     const revoked = Number(result?.modifiedCount ?? result?.changes ?? 0);
 

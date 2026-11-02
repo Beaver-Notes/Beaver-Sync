@@ -34,6 +34,12 @@ const originalMethods = {
     findOne: models.Account.findOne,
     findById: models.Account.findById,
   },
+  // SC-3-02: the revoke routes burn refresh families, so updateMany must be
+  // stubbed alongside create.
+  RefreshToken: {
+    create: models.RefreshToken.create,
+    updateMany: models.RefreshToken.updateMany,
+  },
 };
 
 function resetStubs() {
@@ -44,6 +50,8 @@ function resetStubs() {
   models.Session.find = () => ({ sort: () => ({ lean: () => ([]) }) });
   models.Account.findOne = async () => null;
   models.Account.findById = () => ({ lean: () => null });
+  models.RefreshToken.create = async (data) => ({ id: 'refresh-id', ...data });
+  models.RefreshToken.updateMany = async () => ({ modifiedCount: 0 });
 }
 
 test.before(async () => {
@@ -53,6 +61,7 @@ test.before(async () => {
 test.after(() => {
   Object.assign(models.Session, originalMethods.Session);
   Object.assign(models.Account, originalMethods.Account);
+  Object.assign(models.RefreshToken, originalMethods.RefreshToken);
   return close();
 });
 
@@ -217,6 +226,9 @@ test('DELETE /auth/sessions/:id revokes the correct session', async (t) => {
     }),
   });
 
+  let refreshFilter = null;
+  models.RefreshToken.updateMany = async (filter) => { refreshFilter = filter; return { modifiedCount: 2 }; };
+
   const response = await app.inject({
     method: 'DELETE',
     url: `/auth/sessions/${sessionIdHash}`,
@@ -225,6 +237,9 @@ test('DELETE /auth/sessions/:id revokes the correct session', async (t) => {
 
   assert.equal(response.statusCode, 200);
   assert.equal(saved, true);
+  // SC-3-02: the deleted session's refresh family dies with it.
+  assert.equal(refreshFilter?.sessionIdHash, sessionIdHash);
+  assert.equal(refreshFilter?.revoked, false);
 });
 
 test('DELETE /auth/sessions/:id returns 403 for another users session', async (t) => {
@@ -343,6 +358,8 @@ test('POST /auth/sessions/revoke-all revokes every session except the current on
     updateData = update;
     return { modifiedCount: 4 };
   };
+  let refreshFilter = null;
+  models.RefreshToken.updateMany = async (filter) => { refreshFilter = filter; return { modifiedCount: 3 }; };
 
   const response = await app.inject({
     method: 'POST',
@@ -362,6 +379,9 @@ test('POST /auth/sessions/revoke-all revokes every session except the current on
   assert.equal(updateFilter.revoked, false);
   assert.deepEqual(updateFilter.idHash, { $ne: sessionIdHash });
   assert.equal(updateData.$set.revoked, true);
+  // SC-3-02: every family except the kept session's dies.
+  assert.deepEqual(refreshFilter.sessionIdHash, { $ne: sessionIdHash });
+  assert.equal(refreshFilter.accountId, 'user-a');
 });
 
 test('POST /auth/sessions/revoke-all without keepCurrent revokes every session', async (t) => {
@@ -420,4 +440,73 @@ test('POST /auth/sessions/revoke-all rejects unauthenticated requests', async (t
   });
 
   assert.equal(response.statusCode, 401);
+});
+
+// SC-3-02: rotation must honor session revocation — a stolen refresh token
+// whose session was revoked (password reset, revoke-all, device delete) cannot
+// mint a fresh session, and presenting it burns the whole family.
+test('POST /auth/refresh refuses a refresh token anchored to a revoked session', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  const raw = crypto.randomBytes(32).toString('base64url');
+  const familyHash = hashSessionId('anchored-session');
+
+  models.RefreshToken.findOne = async () => ({
+    idHash: hashSessionId(raw),
+    accountId: 'user-a',
+    sessionIdHash: familyHash,
+    revoked: false,
+    expiresAt: new Date(Date.now() + 3600_000),
+    save: async () => {},
+  });
+  models.Session.findOne = async ({ idHash: h }) => (
+    h === familyHash ? { idHash: h, accountId: 'user-a', revoked: true } : null
+  );
+  let burnedFilter = null;
+  models.RefreshToken.updateMany = async (filter) => { burnedFilter = filter; return { modifiedCount: 2 }; };
+
+  const response = await app.inject({
+    method: 'POST',
+    url: '/auth/refresh',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ refreshToken: raw }),
+  });
+
+  assert.equal(response.statusCode, 401);
+  assert.deepEqual(burnedFilter, { sessionIdHash: familyHash, revoked: false }, 'the whole family is burned');
+});
+
+// The designed recovery path must keep working: an EXPIRED session (natural
+// TTL, not a revocation) is exactly when /auth/refresh is supposed to work.
+test('POST /auth/refresh still works when the anchored session merely expired', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  const raw = crypto.randomBytes(32).toString('base64url');
+  const familyHash = hashSessionId('expired-session');
+  let newSessionCreated = false;
+
+  models.RefreshToken.findOne = async () => ({
+    idHash: hashSessionId(raw),
+    accountId: 'user-a',
+    sessionIdHash: familyHash,
+    revoked: false,
+    expiresAt: new Date(Date.now() + 3600_000),
+    save: async () => {},
+  });
+  models.Session.findOne = async ({ idHash: h }) => (
+    h === familyHash ? { idHash: h, accountId: 'user-a', revoked: false, expiresAt: new Date(Date.now() - 1000) } : null
+  );
+  models.Session.create = async () => { newSessionCreated = true; return { id: 'sess-id' }; };
+
+  const response = await app.inject({
+    method: 'POST',
+    url: '/auth/refresh',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ refreshToken: raw }),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(newSessionCreated, true);
 });

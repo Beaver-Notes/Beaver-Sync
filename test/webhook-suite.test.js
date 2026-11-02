@@ -125,6 +125,14 @@ test.before(async () => {
     if (idToken === 'wrong-iss-jwt') {
       return { getPayload: () => ({ iss: 'evil.com', aud: audience }) };
     }
+    // SC-3-06: a Pub/Sub push token carries the push subscription's service
+    // account as the email claim.
+    if (idToken === 'pinned-sa-jwt') {
+      return { getPayload: () => ({ iss: 'accounts.google.com', aud: audience, email: 'push@beaver-sync.iam.gserviceaccount.com', email_verified: true }) };
+    }
+    if (idToken === 'pinned-wrong-sa-jwt') {
+      return { getPayload: () => ({ iss: 'accounts.google.com', aud: audience, email: 'attacker@evil.example', email_verified: true }) };
+    }
     throw new Error('invalid token');
   };
 });
@@ -326,4 +334,28 @@ test('google: idempotent redelivery', async (t) => {
   assert.equal(r2.statusCode, 200);
   const subs = await models.Subscription.find({ accountId: account.id }).lean();
   assert.equal(subs.length, 1);
+});
+
+// SC-3-06: when GOOGLE_WEBHOOK_SERVICE_ACCOUNT_EMAILS is pinned, only tokens
+// minted by that service account's Pub/Sub push subscription are accepted —
+// any other Google-issued token with a matching audience is refused.
+test('google: pinned service account email rejects foreign tokens and accepts the pinned one', async (t) => {
+  const app = await buildApp();
+  t.after(async () => {
+    delete process.env.GOOGLE_WEBHOOK_SERVICE_ACCOUNT_EMAILS;
+    await app.close();
+  });
+  await cleanTestDb();
+  process.env.GOOGLE_WEBHOOK_SERVICE_ACCOUNT_EMAILS = 'push@beaver-sync.iam.gserviceaccount.com';
+  const account = await makeAccountWithFreePlan();
+  await models.Subscription.updateOne({ accountId: account.id }, { $set: { provider: 'google', googlePurchaseToken: 'tok_pin_1', plan: 'starter', status: 'active' } });
+  const envelope = { message: { data: b64Json({ subscriptionNotification: { notificationType: 4, purchaseToken: 'tok_pin_1', subscriptionId: 'starter_monthly' } }) } };
+
+  const foreign = await app.inject({ method: 'POST', url: '/webhooks/google', headers: { authorization: 'Bearer pinned-wrong-sa-jwt', 'content-type': 'application/json' }, payload: envelope });
+  assert.equal(foreign.statusCode, 401, 'a token from another service account must be refused');
+
+  const pinned = await app.inject({ method: 'POST', url: '/webhooks/google', headers: { authorization: 'Bearer pinned-sa-jwt', 'content-type': 'application/json' }, payload: envelope });
+  assert.equal(pinned.statusCode, 200);
+  const sub = await models.Subscription.findOne({ accountId: account.id }).lean();
+  assert.equal(sub.status, 'active', 'the pinned service account token is processed');
 });

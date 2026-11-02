@@ -169,13 +169,25 @@ test('passkey registration complete verifies and creates credential', async (t) 
     kdfSalt: 'salt1',
     createdAt: new Date().toISOString(),
   });
+  // Adding a passkey to an EXISTING account requires an authenticated caller
+  // (SC-3-04 takeover protection): present that account's session.
+  const rawSession = crypto.randomBytes(32).toString('base64url');
+  models.Session.findOne = async () => ({
+    idHash: 'stub-session-hash',
+    accountId: '507f1f77bcf86cd799439011',
+    revoked: false,
+    expiresAt: new Date(Date.now() + 3600_000),
+    createdAt: new Date(),
+    lastSeenAt: new Date(),
+    save: async () => {},
+  });
   let credentialCreated = null;
   models.Credential.create = async (data) => { credentialCreated = data; return { id: 'c1' }; };
 
   const response = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${rawSession}` },
     payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
   });
 
@@ -189,6 +201,100 @@ test('passkey registration complete verifies and creates credential', async (t) 
   assert.equal(body.user.emailHash, TEST_EMAIL_HASH);
   assert.equal(credentialCreated.accountId, '507f1f77bcf86cd799439011');
   assert.equal(credentialCreated.credentialId, 'cred-1');
+});
+
+// SC-3-04: begin must not bind an account row to an email nobody proved they
+// control — that was the permanent /auth/register 409 lockout.
+test('passkey registration begin does not create an account for an unknown email', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  let accountCreated = 0;
+  models.Account.create = async (data) => { accountCreated += 1; return { id: '507f1f77bcf86cd799439011', ...data }; };
+
+  const response = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'MacBook' }),
+  });
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(accountCreated, 0, 'no account row may be bound before the WebAuthn ceremony completes');
+});
+
+// SC-3-04: an existing account the caller does not control gets the same
+// options-shaped 200 as the unknown-email path (no enumeration); the refusal
+// happens at complete.
+test('passkey registration begin for an existing account returns options without creating anything', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  models.Account.findOne = async () => ({
+    id: '507f1f77bcf86cd799439011',
+    emailHmac: TEST_EMAIL_HASH,
+    createdAt: new Date().toISOString(),
+  });
+  models.Session.findOne = async () => null; // caller is not signed in as that account
+  models.WebAuthnChallenge.findOneAndDelete = async () => ({ challenge: 'test-challenge-1' });
+
+  const response = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'MacBook' }),
+  });
+
+  assert.equal(response.statusCode, 200, 'same shape as the success path (no 403 enumeration)');
+  const body = response.json();
+  assert.equal(body.challenge, 'test-challenge-1');
+
+  const complete = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(complete.statusCode, 403);
+});
+
+// SC-3-04: a pending signup only binds an account AFTER verifyRegistrationResponse
+// succeeds, and the created account carries a sealed email so password reset
+// stays possible.
+test('passkey registration complete creates the account only after verification', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  models.WebAuthnChallenge.findOneAndDelete = async () => ({ challenge: 'test-challenge-1' });
+  models.Account.findOne = async () => null;
+  let accountCreated = null;
+  models.Account.create = async (data) => { accountCreated = data; return { id: '507f1f77bcf86cd799439011', ...data }; };
+
+  // Verification fails: nothing may be bound.
+  const realVerify = swaImpl.verifyRegistrationResponse;
+  swaImpl.verifyRegistrationResponse = async () => { throw new Error('bad attestation'); };
+  const failed = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(failed.statusCode, 400);
+  assert.equal(accountCreated, null, 'a failed ceremony must not bind the email hash');
+
+  // Verification succeeds: account is created with a sealed email.
+  swaImpl.verifyRegistrationResponse = realVerify;
+  const ok = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(ok.statusCode, 201);
+  assert.ok(accountCreated);
+  assert.ok(accountCreated.kdfSalt);
+  assert.ok(accountCreated.emailSealed, 'email must be sealed so password reset stays possible');
+  assert.equal(ok.json().user.kdfSalt, accountCreated.kdfSalt);
 });
 
 test('passkey login begin returns options for existing credentials', async (t) => {
@@ -300,6 +406,195 @@ test('passkey registration rejects expired challenge', async (t) => {
   assert.equal(response.statusCode, 400);
   const body = response.json();
   assert.equal(body.error, 'challenge_expired');
+});
+
+// Round-1 (review of SC-3-04): decoy challenges live under a namespaced key,
+// never the account's real emailHmac slot — a concurrent attacker decoy must
+// not be able to consume the victim's live challenge or be consumed instead of
+// it. The 200-decoy response shape is unchanged.
+test('concurrent decoy begin does not poison the legitimate add-passkey ceremony', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  models.Account.findOne = async () => ({
+    id: '507f1f77bcf86cd799439011',
+    emailHmac: TEST_EMAIL_HASH,
+    kdfSalt: 'salt1',
+    createdAt: new Date().toISOString(),
+  });
+
+  const challengeRows = [];
+  models.WebAuthnChallenge.create = async (data) => { challengeRows.push(data); return { id: `c${challengeRows.length}` }; };
+  models.WebAuthnChallenge.findOneAndDelete = async (filter) => {
+    const index = challengeRows.findIndex((r) => r.emailHmac === filter.emailHmac);
+    return index >= 0 ? challengeRows.splice(index, 1)[0] : null;
+  };
+
+  const victimSession = crypto.randomBytes(32).toString('base64url');
+  const victimSessionStub = {
+    idHash: 'victim-session-hash',
+    accountId: '507f1f77bcf86cd799439011',
+    revoked: false,
+    expiresAt: new Date(Date.now() + 3600_000),
+    createdAt: new Date(),
+    lastSeenAt: new Date(),
+    save: async () => {},
+  };
+
+  // 1. The victim (authenticated owner) begins a real ceremony.
+  models.Session.findOne = async () => ({ ...victimSessionStub });
+  const victimBegin = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${victimSession}` },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'MacBook' }),
+  });
+  assert.equal(victimBegin.statusCode, 200);
+  assert.equal(challengeRows.length, 1);
+  assert.equal(challengeRows[0].emailHmac, TEST_EMAIL_HASH, 'the real ceremony occupies the real slot');
+
+  // 2. An anonymous attacker fires a begin for the same email → decoy 200.
+  models.Session.findOne = async () => null;
+  const attackerBegin = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'Evil' }),
+  });
+  assert.equal(attackerBegin.statusCode, 200, 'decoy keeps the identical 200 shape');
+  assert.equal(attackerBegin.json().challenge, victimBegin.json().challenge, 'same response shape as the real path');
+  assert.equal(challengeRows.length, 2);
+  assert.notEqual(challengeRows[1].emailHmac, TEST_EMAIL_HASH, 'the decoy must NOT occupy the victim\'s slot');
+
+  // 3. The victim completes: must consume THEIR row, not the decoy.
+  models.Session.findOne = async () => ({ ...victimSessionStub });
+  const victimComplete = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${victimSession}` },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(victimComplete.statusCode, 201, `victim ceremony must complete: ${victimComplete.body}`);
+  assert.equal(challengeRows.length, 1, 'only the decoy row remains');
+  assert.notEqual(challengeRows[0].emailHmac, TEST_EMAIL_HASH);
+
+  // 4. The attacker's complete cannot reach the decoy through the real slot.
+  const attackerComplete = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(attackerComplete.statusCode, 400);
+  assert.equal(attackerComplete.json().error, 'challenge_expired');
+});
+
+// Mirror-image ordering: the decoy lands FIRST, then the victim begins — the
+// victim's challenge must land in an unpolluted slot and complete cleanly.
+test('decoy stored first cannot poison a later legitimate ceremony', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  models.Account.findOne = async () => ({
+    id: '507f1f77bcf86cd799439011',
+    emailHmac: TEST_EMAIL_HASH,
+    kdfSalt: 'salt1',
+    createdAt: new Date().toISOString(),
+  });
+
+  const challengeRows = [];
+  models.WebAuthnChallenge.create = async (data) => { challengeRows.push(data); return { id: `c${challengeRows.length}` }; };
+  models.WebAuthnChallenge.findOneAndDelete = async (filter) => {
+    const index = challengeRows.findIndex((r) => r.emailHmac === filter.emailHmac);
+    return index >= 0 ? challengeRows.splice(index, 1)[0] : null;
+  };
+
+  // Attacker's decoy first.
+  models.Session.findOne = async () => null;
+  const attackerBegin = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'Evil' }),
+  });
+  assert.equal(attackerBegin.statusCode, 200);
+  assert.notEqual(challengeRows[0].emailHmac, TEST_EMAIL_HASH);
+
+  // Victim (authenticated) begins after the decoy — real slot stays clean.
+  const victimSession = crypto.randomBytes(32).toString('base64url');
+  const sessionStub = () => ({
+    idHash: 'victim-session-hash',
+    accountId: '507f1f77bcf86cd799439011',
+    revoked: false,
+    expiresAt: new Date(Date.now() + 3600_000),
+    createdAt: new Date(),
+    lastSeenAt: new Date(),
+    save: async () => {},
+  });
+  models.Session.findOne = sessionStub;
+  const victimBegin = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${victimSession}` },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'MacBook' }),
+  });
+  assert.equal(victimBegin.statusCode, 200);
+  assert.equal(challengeRows.length, 2);
+  assert.equal(challengeRows[1].emailHmac, TEST_EMAIL_HASH);
+
+  const victimComplete = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${victimSession}` },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(victimComplete.statusCode, 201, `victim ceremony must complete: ${victimComplete.body}`);
+  assert.equal(challengeRows.length, 1, 'the decoy row was never consumed by the victim');
+});
+
+// The login/begin unknown-account decoy shares the same slot hazard against a
+// victim's passkey SIGNUP for the same email; it must be namespaced too.
+test('login decoy for an unknown email does not consume a signup challenge for that email', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  const challengeRows = [];
+  models.WebAuthnChallenge.create = async (data) => { challengeRows.push(data); return { id: `c${challengeRows.length}` }; };
+  models.WebAuthnChallenge.findOneAndDelete = async (filter) => {
+    const index = challengeRows.findIndex((r) => r.emailHmac === filter.emailHmac);
+    return index >= 0 ? challengeRows.splice(index, 1)[0] : null;
+  };
+
+  // No account exists: login/begin answers with its decoy.
+  models.Account.findOne = async () => null;
+  const decoy = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/login/begin',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL }),
+  });
+  assert.equal(decoy.statusCode, 200);
+  assert.notEqual(challengeRows[0].emailHmac, TEST_EMAIL_HASH, 'login decoy must not occupy the signup slot');
+
+  // A victim signs up for that email: their challenge lands in the clean slot.
+  models.Account.findOne = async () => null;
+  const signupBegin = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/begin',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, deviceLabel: 'MacBook' }),
+  });
+  assert.equal(signupBegin.statusCode, 200);
+  assert.equal(challengeRows[1].emailHmac, TEST_EMAIL_HASH);
+
+  const signupComplete = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/register/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+  });
+  assert.equal(signupComplete.statusCode, 201, `signup must complete despite the earlier login decoy: ${signupComplete.body}`);
+  assert.equal(challengeRows.length, 1, 'the login decoy row was never consumed');
 });
 
 test('passkey endpoints reject invalid email format', async (t) => {

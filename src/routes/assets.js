@@ -393,6 +393,22 @@ async function assetRoutes(app) {
       return reply.status(404).send({ error: 'not_found', message: 'Asset not found.' });
     }
 
+    // SC-3-03: deletion is destructive and debits the ledger, so anything the
+    // caller does not hold in their own account prefix may only be removed by
+    // an owner/editor of the workspace it belongs to. A viewer or note-only
+    // invitee must never reach the shared copy — or the inviter's private copy
+    // that the invitation fallback resolves — let alone delete it.
+    if (located.key !== r2.assetKey(req.userId, assetKey)) {
+      const decoded = decodeAssetKey(assetKey);
+      const member = decoded?.workspaceId
+        ? await WorkspaceMember.findOne({ workspaceId: decoded.workspaceId, accountId: req.userId }).lean()
+        : null;
+      if (!member || !['owner', 'editor'].includes(member.role)) {
+        app.recordSecurityEvent(req, 'asset_delete_denied', { assetKey, reason: 'role' });
+        return reply.status(403).send({ error: 'forbidden', message: 'Only workspace owners and editors can delete shared assets.' });
+      }
+    }
+
     await r2.del(located.key);
 
     // Shared objects carry their workspace in the key itself; debit the

@@ -214,6 +214,14 @@ async function revokeRefreshTokensForSession(rawSessionId, stored = null) {
   await RefreshToken.updateMany({ accountId: stored.accountId, revoked: false }, { $set: { revoked: true } });
 }
 
+// SC-3-02: credential events (password reset, revoke-all) must strand every
+// stolen refresh token, not just one family. The current device loses its
+// silent-relogin token too — that is the intended, standard behavior after a
+// password reset.
+async function revokeAllRefreshTokensForAccount(accountId) {
+  await RefreshToken.updateMany({ accountId, revoked: false }, { $set: { revoked: true } });
+}
+
 async function rotateRefreshToken(raw, req) {
   if (!raw || typeof raw !== 'string' || raw.length < 32) return null;
   const stored = await RefreshToken.findOne({ idHash: hashSessionId(raw) });
@@ -225,6 +233,19 @@ async function rotateRefreshToken(raw, req) {
     return null;
   }
   if (stored.expiresAt < new Date()) return null;
+
+  // SC-3-02: the family is anchored to the session it was minted with, so a
+  // revoked session (password reset, revoke-all, device delete) must cut its
+  // refresh family off too — otherwise a stolen token outlives the reset.
+  // Natural session expiry is NOT a revocation: silent re-login through
+  // /auth/refresh after the session TTL is exactly what the token is for.
+  if (stored.sessionIdHash) {
+    const session = await Session.findOne({ idHash: stored.sessionIdHash });
+    if (session?.revoked) {
+      await revokeRefreshTokensForSession(null, stored);
+      return null;
+    }
+  }
 
   const next = await createRefreshToken(stored.accountId, null, req, stored.sessionIdHash ?? null);
   stored.revoked = true;
@@ -241,6 +262,7 @@ module.exports.validateSession = validateSession;
 module.exports.createRefreshToken = createRefreshToken;
 module.exports.rotateRefreshToken = rotateRefreshToken;
 module.exports.revokeRefreshTokensForSession = revokeRefreshTokensForSession;
+module.exports.revokeAllRefreshTokensForAccount = revokeAllRefreshTokensForAccount;
 module.exports.signToken = signToken;
 module.exports.setSessionCookieIfAvailable = function setSessionCookieIfAvailable(app, reply, rawId) {
   if (app && typeof app.setSessionCookie === 'function') {

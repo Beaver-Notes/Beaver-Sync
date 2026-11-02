@@ -452,9 +452,25 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
     const claimed = await Account.updateOne({ _id: account.id, passwordResetTokenHash: tokenHash, passwordResetExpiresAt: { $gte: new Date() } }, { $set: { passwordResetTokenHash: null, passwordResetExpiresAt: null } });
     if (claimed.modifiedCount === 0) return reply.status(400).send({ error: 'invalid_token', message: 'Invalid or expired reset token.' });
     const newHash = await bcrypt.hash(nextPw, BCRYPT_ROUNDS);
-    await Account.updateOne({ _id: account.id }, { $set: { passwordHash: newHash, failedLoginAttempts: 0, lockedUntil: null } });
+    // SC-3-02: a password reset strands every credential issued before it.
+    // jwtRevokedAt kills legacy JWTs (the middleware compares token iat against
+    // it), and the account-wide refresh burn below is deliberate: the current
+    // device is logged out too, because a stolen refresh token surviving the
+    // reset is exactly what this endpoint exists to prevent.
+    await Account.updateOne({ _id: account.id }, { $set: { passwordHash: newHash, failedLoginAttempts: 0, lockedUntil: null, jwtRevokedAt: new Date() } });
     const { Session } = require('../models');
     await Session.updateMany({ accountId: account.id }, { revoked: true });
+    const { revokeAllRefreshTokensForAccount } = require('../middleware/auth');
+    await revokeAllRefreshTokensForAccount(account.id);
+    // Round-1 (review of SC-3-02): a passkey on the account is a live
+    // credential too — without this, a squatter's passkey keeps silent access
+    // after the victim recovers the account via reset. The recovering user
+    // always keeps a working factor: reset-complete sets a fresh passwordHash,
+    // so sign-in by password works (passkey-only accounts got emailSealed at
+    // signup, which is what made this reset possible at all). Containment
+    // tradeoff: every passkey on the account dies and must be re-registered.
+    const { Credential } = require('../models');
+    await Credential.deleteMany({ accountId: account.id });
     try { const { getDb } = require('../db'); await getDb().query('DELETE FROM ws_tickets WHERE account_id = $1', [account.id]); } catch {}
     req.userId = account.id;
     audit(req, 'password_reset_complete', {});
