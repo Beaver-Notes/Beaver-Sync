@@ -127,8 +127,19 @@ async function forwardToRealEmail(alias, emailContent) {
     throw new Error(`Alias not found or expired: ${alias}`);
   }
 
-  const forwardHost = process.env.FORWARD_SMTP_HOST;
-  if (forwardHost) {
+  const client = getResend();
+  if (client && process.env.EMAIL_ENABLED !== "false") {
+    // Forward via Resend using the existing key/from address; reply_to keeps
+    // replies going to the original sender rather than to the alias.
+    await client.emails.send({
+      from: FROM_ADDRESS,
+      to: resolved.email,
+      reply_to: emailContent.from || undefined,
+      subject: emailContent.subject || "Forwarded message",
+      html: emailContent.html || emailContent.text || "",
+    });
+  } else if (process.env.FORWARD_SMTP_HOST) {
+    const forwardHost = process.env.FORWARD_SMTP_HOST;
     const forwardPort = parseInt(process.env.FORWARD_SMTP_PORT || "587", 10);
     const forwardUser = process.env.FORWARD_SMTP_USER || "";
     const forwardPass = process.env.FORWARD_SMTP_PASS || "";
