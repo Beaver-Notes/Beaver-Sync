@@ -6,5 +6,8 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "notify-inbound",
   "main": "worker.js",
-  "compatibility_date": "2026-01-15"
+  "compatibility_date": "2026-01-15",
+  "vars": {
+    "NOTIFY_API_URL": "https://api.beavernotes.com"
+  }
 }
