@@ -8,6 +8,5 @@
     # routing works; if relay scales, add Redis (docker-compose.scale.yml) or
     # build Caddy with the cookie lb_policy module.
     reverse_proxy @websockets ws-relay:8080
-    reverse_proxy /ws/* ws-relay:8080
     reverse_proxy api:3000
 }

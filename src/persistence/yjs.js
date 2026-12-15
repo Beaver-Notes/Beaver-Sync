@@ -16,6 +16,11 @@ const BATCH_INSERT_CHUNK = 500;
 const UPDATE_INSERT_COLUMNS =
   '(id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at)';
 const UPDATE_COLUMN_COUNT = 9;
+const {
+  bindingIdAmong,
+  lockNoteBindings,
+  findNoteBindingConflicts,
+} = require('./note-binding');
 
 // Storage belongs to the workspace, so the quota is charged to the plan of the
 // account that OWNS the workspace, not the plan of whoever pushed the update.
@@ -97,13 +102,34 @@ async function storeNotesBatch(workspaceId, notes, quota = null) {
     uniqueRows.push(row);
   }
 
+  let notesToStore = notes;
+  let uniqueRowsToStore = uniqueRows;
+  let eligibleBatchLength = batch.length;
+
   await transaction(async (client) => {
+    // Serialize registration across every path that can create a note binding.
+    // Chunk slots share the base note's binding; `meta` is workspace-scoped.
+    const bindingIds = await lockNoteBindings(client, notes.map((note) => note.noteId));
+
+    // Re-check after acquiring the transaction locks; route preflight alone
+    // races when two workspaces receive the same first push.
+    const blockedBindings = await findNoteBindingConflicts(client, workspaceId, bindingIds);
+    notesToStore = notes.filter((note) => {
+      // Literal-first: `bindingIds` holds the resolved binding of every id in
+      // the batch, so a real note ending in `_c5` binds itself.
+      const bindingId = bindingIdAmong(note.noteId, bindingIds);
+      return bindingId === null || !blockedBindings.has(bindingId);
+    });
+    const noteIdsToStore = new Set(notesToStore.map((note) => note.noteId));
+    uniqueRowsToStore = uniqueRows.filter((row) => noteIdsToStore.has(row[2]));
+    eligibleBatchLength = notesToStore.reduce((count, note) => count + note.updates.length, 0);
+
     // First registration: note ids absent from BOTH journals become server-
     // known with this push. Reconcile their pre-existing collaboration rows so
     // a squatter who claimed the id while it was unpushed cannot survive into
     // key distribution. Detection is global (any workspace), matching
     // callerOwnsNote's "claimed everywhere" rule.
-    const noteIds = [...new Set(notes.map((n) => n.noteId))];
+    const noteIds = [...new Set(notesToStore.map((n) => n.noteId))];
     const { rows: knownRows } = await client.query(`
       SELECT DISTINCT note_id FROM yjs_doc_updates WHERE note_id = ANY($1)
       UNION
@@ -117,29 +143,31 @@ async function storeNotesBatch(workspaceId, notes, quota = null) {
     // rows this call actually inserts.
     const existingIdentities = new Set();
     {
-      const identityParams = uniqueRows.flatMap((row) => [row[2], row[5], row[6]]);
-      const placeholders = uniqueRows
-        .map((_, i) => `(note_id = $${i * 3 + 2} AND device_id = $${i * 3 + 3} AND clock = $${i * 3 + 4})`)
-        .join(' OR ');
-      const { rows } = await client.query(`
-        SELECT note_id, device_id, clock
-        FROM yjs_doc_updates
-        WHERE workspace_id = $1 AND (${placeholders})
-      `, [workspaceId, ...identityParams]);
-      for (const r of rows) {
-        existingIdentities.add(identityOf(r.note_id, r.device_id, r.clock));
+      if (uniqueRowsToStore.length > 0) {
+        const identityParams = uniqueRowsToStore.flatMap((row) => [row[2], row[5], row[6]]);
+        const placeholders = uniqueRowsToStore
+          .map((_, i) => `(note_id = $${i * 3 + 2} AND device_id = $${i * 3 + 3} AND clock = $${i * 3 + 4})`)
+          .join(' OR ');
+        const { rows } = await client.query(`
+          SELECT note_id, device_id, clock
+          FROM yjs_doc_updates
+          WHERE workspace_id = $1 AND (${placeholders})
+        `, [workspaceId, ...identityParams]);
+        for (const r of rows) {
+          existingIdentities.add(identityOf(r.note_id, r.device_id, r.clock));
+        }
       }
     }
 
-    for (const row of uniqueRows) {
+    for (const row of uniqueRowsToStore) {
       if (!existingIdentities.has(identityOf(row[2], row[5], row[6]))) {
         acceptedBytes += row[3].byteLength;
       }
     }
 
     // Insert in chunks to bound statement size and round-trips.
-    for (let i = 0; i < uniqueRows.length; i += BATCH_INSERT_CHUNK) {
-      const chunk = uniqueRows.slice(i, i + BATCH_INSERT_CHUNK);
+    for (let i = 0; i < uniqueRowsToStore.length; i += BATCH_INSERT_CHUNK) {
+      const chunk = uniqueRowsToStore.slice(i, i + BATCH_INSERT_CHUNK);
       const placeholders = chunk
         .map((_, r) => `(${Array.from({ length: UPDATE_COLUMN_COUNT }, (_, c) => `$${r * UPDATE_COLUMN_COUNT + c + 1}`).join(', ')})`)
         .join(', ');
@@ -196,11 +224,11 @@ async function storeNotesBatch(workspaceId, notes, quota = null) {
     }
   });
 
-  const identityParams = uniqueRows.flatMap((row) => [row[2], row[5], row[6]]);
-  const placeholders = uniqueRows
+  const identityParams = uniqueRowsToStore.flatMap((row) => [row[2], row[5], row[6]]);
+  const placeholders = uniqueRowsToStore
     .map((_, i) => `(note_id = $${i * 3 + 2} AND device_id = $${i * 3 + 3} AND clock = $${i * 3 + 4})`)
     .join(' OR ');
-  const storedRows = uniqueRows.length
+  const storedRows = uniqueRowsToStore.length
     ? (await query(`
       SELECT note_id, ts, clock, device_id
       FROM yjs_doc_updates
@@ -208,14 +236,14 @@ async function storeNotesBatch(workspaceId, notes, quota = null) {
     `, [workspaceId, ...identityParams])).rows
     : [];
   const checkpoint = checkpointForRows(storedRows);
-  const checkpoints = Object.fromEntries(notes.map(({ noteId }) => [
+  const checkpoints = Object.fromEntries(notesToStore.map(({ noteId }) => [
     noteId,
     checkpointForRows(storedRows.filter((row) => row.note_id === noteId)),
   ]));
 
   return {
     accepted,
-    duplicate: batch.length - accepted,
+    duplicate: eligibleBatchLength - accepted,
     acceptedBytes,
     checkpoint,
     checkpoints,

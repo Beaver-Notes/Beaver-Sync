@@ -3,7 +3,9 @@
 const { z } = require('zod');
 const persistence = require('../persistence/yjs');
 const { Device, NoteInvitation, WorkspaceMember } = require('../models');
+const { bindingIdAmong, resolveBindingIds } = require('../persistence/note-binding');
 const { audit } = require('../lib/audit');
+const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 const { isFreePlan } = require('../lib/plans');
 const { isEnterpriseMode } = require('../lib/license');
 const { resolveEffectivePlan } = require('../lib/plan-resolution');
@@ -21,14 +23,51 @@ const SYNC_KEY_PATTERN = /^([a-zA-Z0-9_-]{1,256})~~([a-zA-Z0-9_-]{1,128})~~([0-9
 // library in, and the same note then shows up (and deletes) everywhere (F30).
 async function boundWorkspaces(noteIds) {
   if (!noteIds.length) return new Map();
+  // Literal-first: an id that already has rows is a note even when it ends in
+  // `_c5` / `_manifest`, and only an id with no rows is a chunk slot of its
+  // base (`note-binding.resolveBindingIds`).
+  const resolved = await resolveBindingIds(getPool(), noteIds);
+  const baseOf = (id) => bindingIdAmong(id, resolved)
+    ?? String(id).replace(CHUNK_SLOT_SUFFIX, '');
   const { rows } = await getPool().query(
-    `SELECT DISTINCT ON (note_id) note_id, workspace_id
-       FROM yjs_doc_updates
-      WHERE note_id = ANY($1::text[])
-      ORDER BY note_id, created_at ASC`,
-    [noteIds]
+    `WITH known_bindings AS (
+       SELECT workspace_id,
+              CASE
+                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+              END AS note_id
+         FROM yjs_doc_updates
+        WHERE CASE
+                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+              END = ANY($1::text[])
+       UNION
+       SELECT workspace_id,
+              CASE
+                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+              END
+         FROM sync_document_state
+        WHERE CASE
+                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+              END = ANY($1::text[])
+     )
+     SELECT note_id, array_agg(workspace_id ORDER BY workspace_id) AS workspace_ids
+       FROM known_bindings
+      GROUP BY note_id`,
+    [resolved]
   );
-  return new Map(rows.map((row) => [row.note_id, row.workspace_id]));
+  // A healthy note has exactly one binding. If legacy/corrupt rows disagree,
+  // preserve isolation by refusing to add it to either workspace.
+  // Key by every id the caller sent, so a slot id resolves through its base.
+  const byBase = new Map(rows.map((row) => [row.note_id, row.workspace_ids]));
+  const bound = new Map();
+  for (const id of noteIds) {
+    const owners = byBase.get(baseOf(id));
+    if (owners) bound.set(baseOf(id), owners);
+  }
+  return bound;
 }
 
 const UpdateSchema = z.object({
@@ -139,26 +178,54 @@ function summarizeStoredBatch(result) {
 // Notes an account was invited to individually (a "shared note": collaborator
 // on one note, not a member of the workspace that holds it). Used to authorize
 // push/pull of those notes without granting workspace membership.
+// Chunked-document slots (Beaver-Notes item 7): a huge note's content is
+// derived into `<noteId>_c<N>` chunk docs plus a `<noteId>_manifest` index,
+// pushed alongside the base note by the same journal protocol. Slots are
+// access-shadows of their base note: invitations, workspace binding and write
+// roles resolve against the BASE id. The suffix stays inside the note-id
+// charset ([a-zA-Z0-9_-]); it mirrors `baseNoteId()` in the client's
+// chunking.js — keep the two in sync.
+const CHUNK_SLOT_SUFFIX = /_(c\d+|manifest)$/;
+const CHUNK_PREFIX = /^c_(.+)_(?:c\d+|manifest)$/;
+
+function baseNoteIdOf(noteId) {
+  const id = String(noteId || '');
+  // New chunk slots are unambiguously prefixed; legacy suffix ids inherit
+  // their base until the client rebuild writes a `c_` slot.
+  return CHUNK_PREFIX.exec(id)?.[1] ?? id.replace(CHUNK_SLOT_SUFFIX, '');
+}
+
 async function invitedNoteIds(userId, noteIds) {
   if (!Array.isArray(noteIds) || noteIds.length === 0) return new Set();
+  // Invitations are recorded for base note ids; a chunk slot inherits the
+  // invite of the note it derives from.
+  const baseIds = [...new Set(noteIds.map(baseNoteIdOf))];
   const rows = await NoteInvitation.find(
-    { userId, noteId: { $in: noteIds } }
+    { userId, noteId: { $in: baseIds } }
   ).lean();
-  return new Set(rows.map((r) => r.noteId));
+  const invitedBases = new Set(rows.map((r) => r.noteId));
+  return new Set(noteIds.filter((id) => invitedBases.has(baseNoteIdOf(id))));
 }
 
 // Verifies the note actually lives in `workspaceId`'s journal, so an invitation
 // cannot be used to touch the same note id in a different workspace.
 async function notesOwnedByWorkspace(noteIds, workspaceId) {
   if (!Array.isArray(noteIds) || noteIds.length === 0) return new Set();
+  // Chunk slots have no journal rows of their own until first push; ownership
+  // follows the base note's binding.
+  const baseIds = [...new Set(noteIds.map(baseNoteIdOf))];
   const { rows } = await getPool().query(`
     SELECT DISTINCT note_id FROM (
       SELECT note_id FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = ANY($2)
       UNION ALL
       SELECT note_id FROM sync_document_state WHERE workspace_id = $1 AND note_id = ANY($2)
     ) t
-  `, [workspaceId, noteIds]);
-  return new Set(rows.map((r) => r.note_id));
+  `, [workspaceId, baseIds]);
+  const boundBases = new Set(rows.map((r) => r.note_id));
+  // Return the REQUESTED ids whose base is bound, so callers' set-size
+  // comparisons against the raw request keep working for mixed batches
+  // (base notes + their chunk slots).
+  return new Set(noteIds.filter((id) => boundBases.has(baseNoteIdOf(id))));
 }
 
 // A caller may push/pull a workspace's notes when they are a MEMBER of it, or
@@ -175,7 +242,9 @@ const noteAccessCache = new Map();
 
 function getNoteAccessCacheKey(userId, workspaceId, noteIds, write) {
   const sorted = [...noteIds].sort();
-  return `${userId}:${workspaceId}:${write ? 'w' : 'r'}:${sorted.join(',')}`;
+  // JSON, not comma-join: note ids may contain ',' (schema allows any 256-char
+  // string), so ['a,b'] and ['a','b'] must never share a cache entry.
+  return `${userId}:${workspaceId}:${write ? 'w' : 'r'}:${JSON.stringify(sorted)}`;
 }
 
 function getCachedNoteAccess(key) {
@@ -229,13 +298,14 @@ async function requireNoteAccess(req, reply, workspaceId, noteIds, { write }) {
     return null;
   }
   // An invite carries a role: a viewer may read the note but must not write it
-  // (F28). Membership above already enforces the same split.
+  // (F28). Membership above already enforces the same split. Invitation rows
+  // carry base note ids; chunk slots write through their base's role.
   if (write) {
     const rows = await NoteInvitation.find({ userId: req.userId }).lean();
     const editable = new Set(
-      rows.filter((row) => row.role === 'editor' && noteIds.includes(row.noteId)).map((row) => row.noteId)
+      rows.filter((row) => row.role === 'editor' && noteIds.some((id) => baseNoteIdOf(id) === row.noteId)).map((row) => row.noteId)
     );
-    if (!noteIds.every((id) => editable.has(id))) {
+    if (!noteIds.every((id) => editable.has(baseNoteIdOf(id)))) {
       reply.status(403).send({ error: 'note_write_forbidden' });
       // Failures are never cached: re-check the DB next request.
       return null;
@@ -309,16 +379,35 @@ async function yjsSyncRoutes(app) {
     // first and silently reject the other workspaces' meta docs (no note list
     // for their members). It is workspace-scoped, not a note: skip it.
     const isMetaDoc = (noteId) => noteId === 'meta';
+    // Chunk slots bind through their base note: a slot for a note living in
+    // another workspace is dropped instead of squatting a binding here, and a
+    // fresh slot lands in the same workspace as the base it derives from.
     const bound = await boundWorkspaces(
-      notes.map((n) => n.noteId).filter((id) => !isMetaDoc(id)),
+      notes.map((n) => baseNoteIdOf(n.noteId)).filter((id) => !isMetaDoc(id)),
     );
     const acceptedNotes = notes.filter((n) => {
       if (isMetaDoc(n.noteId)) return true;
-      const owner = bound.get(n.noteId);
-      return !owner || owner === workspaceId;
+      const owners = bound.get(baseNoteIdOf(n.noteId));
+      return !owners || (owners.length === 1 && owners[0] === workspaceId);
     });
-    if (acceptedNotes.length !== notes.length) {
-      req.log.info(`[yjs-sync] dropped ${notes.length - acceptedNotes.length} note(s) bound to another workspace`);
+    // Report the drops so the client can stop re-pushing them: unacked it
+    // re-collects and re-seals the same notes on every tick, forever, with no
+    // feedback at all. `dropped` is additive; older clients ignore it.
+    // `workspaceId` names the binding the note actually lives under (only when
+    // the stored bindings agree on one), which is what lets the client record
+    // it locally and exclude the note from later pushes.
+    const dropped = notes
+      .filter((n) => !acceptedNotes.includes(n))
+      .map((n) => {
+        const owners = bound.get(baseNoteIdOf(n.noteId)) || [];
+        return {
+          noteId: n.noteId,
+          reason: 'workspace_bound_elsewhere',
+          workspaceId: owners.length === 1 ? owners[0] : null,
+        };
+      });
+    if (dropped.length) {
+      req.log.info(`[yjs-sync] dropped ${dropped.length} note(s) bound to another workspace`);
     }
 
     for (const { noteId, updates } of acceptedNotes) {
@@ -409,6 +498,7 @@ async function yjsSyncRoutes(app) {
 
     const response = { accepted, duplicate, sizeBytes, checkpoint };
     if (notes.length > 1) response.checkpoints = result.checkpoints;
+    if (dropped.length) response.dropped = dropped;
     return reply.status(201).send(response);
   });
 
@@ -473,6 +563,39 @@ async function yjsSyncRoutes(app) {
     return reply.send({ noteIds: await persistence.listNoteIds(workspaceId) });
   });
 
+  // Delete a note's whole journal once the note is gone, so a device that still
+  // holds it stops pulling orphaned content the meta doc no longer lists.
+  // Member-scoped (owner/editor): an invited collaborator cannot erase another
+  // account's note.
+  app.delete('/note', { ...protect, bodyLimit: 4096 }, async (req, reply) => {
+    const parsed = z.object({
+      workspaceId: z.string().min(1).max(256),
+      noteId: z.string().min(1).max(256),
+      // Optional: callers with a chunk manifest name the derived slots
+      // explicitly. The server cannot infer them from a suffix because a real
+      // nanoid note may legitimately end in _c1.
+      slotIds: z.array(z.string().min(1).max(256)).max(512).optional(),
+    }).strict().safeParse(req.body ?? {});
+    if (!parsed.success) return validationError(reply, parsed);
+    const { workspaceId, noteId, slotIds = [] } = parsed.data;
+    if (!await requireWorkspaceWriter(req, reply, workspaceId)) return;
+    // Exact-id deletion only: no suffix stripping, so a literal note whose id
+    // happens to look like a slot is never collateral damage.
+    const ids = [...new Set([noteId, ...slotIds])];
+    const placeholders = ids.map((_, i) => '$' + (i + 2) + '::text').join(', ');
+    const { rowCount } = await getPool().query(
+      'DELETE FROM yjs_doc_updates WHERE workspace_id = $1::text AND note_id IN (' + placeholders + ')',
+      [workspaceId, ...ids]
+    );
+    await getPool().query(
+      'DELETE FROM sync_document_state WHERE workspace_id = $1::text AND note_id IN (' + placeholders + ')',
+      [workspaceId, ...ids]
+    );
+    audit(req, 'yjs_note_deleted', { workspaceId, noteId, rows: rowCount, slotIds });
+    emitWebhookEvent('note.deleted', { accountId: req.userId, workspaceId, noteId, deletedRows: rowCount });
+    return reply.send({ deleted: true, deletedRows: rowCount });
+  });
+
   // Compaction deletes journal rows, but it must keep working for an account at
   // its plan device cap, so this stays on the read guard; requireWorkspaceWriter
   // below is what refuses a viewer.
@@ -510,3 +633,5 @@ async function yjsSyncRoutes(app) {
 
 module.exports = yjsSyncRoutes;
 module.exports.summarizeStoredBatch = summarizeStoredBatch;
+module.exports.requireNoteAccess = requireNoteAccess;
+module.exports.getNoteAccessCacheKey = getNoteAccessCacheKey;

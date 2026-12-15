@@ -9,6 +9,7 @@ process.on('uncaughtException', (err) => {
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[ws-relay][fatal] unhandledRejection', { reason: reason instanceof Error ? { message: reason.message, stack: reason.stack } : reason });
+  process.exit(1);
 });
 // The relay is a pure authenticated message bus. Client Yjs frames arrive
 // end-to-end encrypted (MAGIC || IV || AES-256-GCM) and are undecryptable here
@@ -101,6 +102,29 @@ function broadcastToRoom(documentName, msg, excludeWs, fromRelay = false, sender
   }
 }
 
+// SV-7: rooms live in this process's memory, so both the room count and the
+// sockets inside one room are bounded. Read per connection so a deployment (or a
+// test) can set them without a restart.
+function maxRooms() {
+  return Math.max(1, parseInt(process.env.WS_RELAY_MAX_ROOMS ?? '100', 10));
+}
+
+function maxClientsPerRoom() {
+  return Math.max(1, parseInt(process.env.WS_RELAY_MAX_CLIENTS_PER_ROOM ?? '20', 10));
+}
+
+// An upgrade that is refused still owes the client an HTTP answer, so it learns
+// why instead of seeing a socket close with no status.
+function refuseUpgrade(socket, status, code, message) {
+  const body = JSON.stringify({ error: code, message, retriable: false });
+  const reason = status === 429 ? 'Too Many Requests' : 'Service Unavailable';
+  socket.write(
+    `HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\n`
+    + `Content-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`
+  );
+  socket.destroy();
+}
+
 function sendText(ws, obj) {
   if (ws.readyState === 1) {
     try { ws.send(JSON.stringify(obj)); } catch { /* ignore */ }
@@ -166,6 +190,23 @@ function handleUpgrade(req, socket, head) {
       const readOnly = role === 'viewer' || role === 'guest';
       if (process.env.NODE_ENV !== 'production') {
         console.log(`[ws-relay] upgrade accepted: ${documentName} user=${userId} role=${role}${deviceId ? ` deviceId=${deviceId}` : ''}`);
+      }
+
+      // SV-7: refuse before the upgrade, so the cap is a clean answer rather
+      // than a socket that opens and dies. The count is read again here (not at
+      // the top of the function) because the auth await is where another
+      // connection can land.
+      const existingRoom = rooms.get(documentName);
+      const roomSize = existingRoom ? existingRoom.conns.size : 0;
+      if (roomSize >= maxClientsPerRoom()) {
+        console.warn(`[ws-relay] upgrade refused: ${documentName} already has ${roomSize} clients`);
+        refuseUpgrade(socket, 503, 'room_full', `This room already has ${roomSize} connections (limit ${maxClientsPerRoom()}).`);
+        return;
+      }
+      if (!existingRoom && rooms.size >= maxRooms()) {
+        console.warn(`[ws-relay] upgrade refused: ${rooms.size} rooms open`);
+        refuseUpgrade(socket, 503, 'relay_full', `The relay is serving ${rooms.size} rooms (limit ${maxRooms()}).`);
+        return;
       }
 
       wss.handleUpgrade(req, socket, head, (ws) => {

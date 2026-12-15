@@ -121,3 +121,80 @@ test('POST /workspaces rejects a non-string vaultWrappedKeys', async (t) => {
     assert.equal(res.json().error, 'validation_error');
   }
 });
+
+// A workspace provisioned before the account had a vault key is wrapped for
+// devices only: reinstalling strands its key. The owner's key-holding device
+// publishes the passphrase-recoverable copy on the existing row.
+test('PATCH /workspaces/:id publishes the vault-wrapped key once', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const owner = await register('starter');
+  const orgId = `org-vk-4-${crypto.randomBytes(4).toString('hex')}`;
+  await seedOrg(orgId, owner.id, 'team');
+
+  const created = await app.inject({
+    method: 'POST',
+    url: '/workspaces',
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: createPayload(orgId, [{ userId: owner.id, wrappedKey: 'wrapped-owner' }]),
+  });
+  assert.equal(created.statusCode, 201);
+  const workspaceId = created.json().id;
+  // Provisioned without a vault key: nothing recoverable yet.
+  assert.equal(created.json().vaultWrappedKeys, null);
+
+  const envelope = JSON.stringify({ v: 5, meta: { device: 'beaver-vault' }, iv: 'iv-b64', enc: 'enc-b64' });
+  const patch = await app.inject({
+    method: 'PATCH',
+    url: `/workspaces/${workspaceId}`,
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: { vaultWrappedKeys: envelope },
+  });
+  assert.equal(patch.statusCode, 200);
+  assert.equal(patch.json().vaultWrappedKeys, envelope);
+  assert.equal((await models.Workspace.findById(workspaceId).lean()).vaultWrappedKeys, envelope);
+
+  // Republishing the same copy is a no-op, not a conflict.
+  const again = await app.inject({
+    method: 'PATCH',
+    url: `/workspaces/${workspaceId}`,
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: { vaultWrappedKeys: envelope },
+  });
+  assert.equal(again.statusCode, 200);
+
+  // A different copy must never replace the vault's own workspace key.
+  const other = JSON.stringify({ v: 5, meta: { device: 'beaver-vault' }, iv: 'iv-2', enc: 'enc-2' });
+  const conflict = await app.inject({
+    method: 'PATCH',
+    url: `/workspaces/${workspaceId}`,
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: { vaultWrappedKeys: other },
+  });
+  assert.equal(conflict.statusCode, 409);
+  assert.equal((await models.Workspace.findById(workspaceId).lean()).vaultWrappedKeys, envelope);
+
+  // The envelope is readable by a device that unlocks the vault: GET serves it.
+  const listRes = await app.inject({ method: 'GET', url: '/workspaces', headers: authHeader(owner) });
+  const ws = listRes.json().workspaces.find((w) => w.id === workspaceId);
+  assert.equal(ws.vaultWrappedKeys, envelope);
+
+  // Validation and authorization still gate the write.
+  const bad = await app.inject({
+    method: 'PATCH',
+    url: `/workspaces/${workspaceId}`,
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: { vaultWrappedKeys: '' },
+  });
+  assert.equal(bad.statusCode, 400);
+
+  const stranger = await register('starter');
+  const denied = await app.inject({
+    method: 'PATCH',
+    url: `/workspaces/${workspaceId}`,
+    headers: { ...authHeader(stranger), 'content-type': 'application/json' },
+    payload: { vaultWrappedKeys: 'other-envelope' },
+  });
+  assert.equal(denied.statusCode, 403);
+});

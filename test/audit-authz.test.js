@@ -10,6 +10,8 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.ENTERPRISE_MODE = 'false';
 
 const { close, query } = require('../src/db');

@@ -20,6 +20,8 @@ const { close } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { Account, WebAuthnChallenge, Credential } = require('../src/models');
 const { createEmailHash } = require('../src/lib/crypto');
+const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
+const TEST_DEVICE_ID = 'test-device';
 
 // Mock @simplewebauthn/server so passkey routes work without a browser
 let credCounter = 0;
@@ -64,8 +66,8 @@ test('POST /auth/register creates a new account and returns a session token', as
   const res = await app.inject({
     method: 'POST',
     url: '/auth/register',
-    headers: { 'content-type': 'application/json' },
-    payload: { email: 'alice@example.com', password: 'super-secure-password-123' },
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: { email: 'alice@example.com', password: 'super-secure-password-123', kemPublicKey: TEST_KEM_PUBLIC_KEY },
   });
 
   assert.equal(res.statusCode, 201);
@@ -82,8 +84,8 @@ test('POST /auth/register rejects duplicate email', async (t) => {
   const res = await app.inject({
     method: 'POST',
     url: '/auth/register',
-    headers: { 'content-type': 'application/json' },
-    payload: { email: 'alice@example.com', password: 'another-password-123' },
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: { email: 'alice@example.com', password: 'another-password-123', kemPublicKey: TEST_KEM_PUBLIC_KEY },
   });
 
   assert.equal(res.statusCode, 409);
@@ -265,8 +267,8 @@ test('passkey: register complete creates credential and returns session', async 
   const res = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
-    payload: { email, registrationResponse: { id: 'test' } },
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: { email, kemPublicKey: TEST_KEM_PUBLIC_KEY, registrationResponse: { id: 'test' } },
   });
 
   assert.equal(res.statusCode, 201);
@@ -318,8 +320,8 @@ test('passkey: login begin returns options for existing credentials', async (t) 
   const complete = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
-    payload: { email, registrationResponse: {} },
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: { email, kemPublicKey: TEST_KEM_PUBLIC_KEY, registrationResponse: {} },
   });
   assert.equal(complete.statusCode, 201);
 
@@ -356,8 +358,8 @@ test('passkey: login complete verifies and issues session', async (t) => {
   const regComplete = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
-    payload: { email, registrationResponse: {} },
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: { email, kemPublicKey: TEST_KEM_PUBLIC_KEY, registrationResponse: {} },
   });
   assert.equal(regComplete.statusCode, 201);
 
@@ -396,8 +398,8 @@ test('GET /plans returns plan and prices for an expired subscription', async (t)
   const reg = await app.inject({
     method: 'POST',
     url: '/auth/register',
-    headers: { 'content-type': 'application/json' },
-    payload: { email: 'expired-plans@example.com', password: 'super-secure-password-123' },
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: { email: 'expired-plans@example.com', password: 'super-secure-password-123', kemPublicKey: TEST_KEM_PUBLIC_KEY },
   });
   assert.equal(reg.statusCode, 201);
   const { token, user } = reg.json();

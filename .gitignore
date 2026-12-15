@@ -15,4 +15,7 @@ backups/*.dump
 
 # Local planning docs - NEVER commit
 docs/plans/
+# Audit notes (server readiness tracker/changelog) - NEVER commit
+audit/
+/scripts/manual-test.md
 

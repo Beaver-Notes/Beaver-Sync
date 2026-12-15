@@ -25,6 +25,21 @@
  * such an asset is never deleted -- including genuinely orphaned ones. That is
  * a deliberate storage-leak-over-data-loss trade.
  *
+ * Known gap, deliberately not swept here: R2 snapshot objects under
+ * `yjs/<workspaceId>/<noteId>/`. A workspace reset (repositories/syncWorkspaceState.js
+ * `resetState`) deletes the sync_document_state rows that reference them, so every
+ * snapshot object in a reset-then-not-rejoined workspace is unreachable dead
+ * weight this job never reclaims. A correct sweep needs three guards that
+ * `selectOrphanAssets` does not yet express: the `yjs/` prefix must be split into
+ * workspace+note the way `splitAssetObject` splits asset keys; deletion must
+ * require a row in neither sync_document_state nor yjs_doc_updates for that pair;
+ * and the same grace period must apply, because an in-flight
+ * `/initialize/snapshot` upload exists with no referencing row for up to the
+ * claim TTL (30 min) and deleting it would destroy the rejoin seed itself.
+ * Until all three hold, leftover objects are a storage leak, not data loss.
+ * shortcut: snapshot-orphan sweep unbuilt (no prefix splitter for yjs/ keys,
+ * in-flight-claim guard), revisit when r2.listObjects gains prefix paging.
+ *
  * The scheduler is off unless ASSET_GC_INTERVAL_MS > 0. Even when running, it
  * is dry-run unless ASSET_GC_DRY_RUN=false, so enabling the schedule never
  * deletes until explicitly armed.

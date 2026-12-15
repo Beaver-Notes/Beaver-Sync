@@ -2,16 +2,17 @@
 
 const bcrypt = require('bcrypt');
 const { z }  = require('zod');
-const { Account, Subscription, Workspace, WorkspaceMember, Organization, OrgMember, OrgSubscription } = require('../models');
-const { createEmptyState } = require('../repositories/syncWorkspaceState');
+const { Account, Subscription } = require('../models');
 const { createSession, createRefreshToken, setSessionCookieIfAvailable } = require('../middleware/auth');
 const { validatePublicKey } = require('../lib/recipient-wrap');
+const { createSignupAccount } = require('../lib/account-workspace-lifecycle');
 const { createEmailHash, hashPasswordResetToken } = require('../lib/crypto');
 const mlkem = require('../lib/mlkem');
 const { sendWelcomeEmail, sendPasswordResetEmail } = require('../email');
 const { audit } = require('../lib/audit');
 const { isEnterpriseMode } = require('../lib/license');
 const { getQuotaBytes } = require('../lib/plans');
+const { legacyAuthEnabled } = require('../lib/auth-policy');
 
 // Cost 10 (OWASP's floor) instead of 12: at 12 a single login burned ~1.3 s of
 // CPU on the 1-vCPU prod box, so a handful of concurrent sign-ins stalled every
@@ -40,8 +41,9 @@ const RegisterSchema = z.object({
     .string()
     .min(12, 'Password must be at least 12 characters')
     .max(128, 'Password too long'),
-  kemPublicKey: z.string().max(4096).optional(),
+  kemPublicKey: z.string().max(4096),
   username: z.string().max(50).optional(),
+  workspaceId: z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/).optional(),
 });
 
 const LoginSchema = z.object({
@@ -51,7 +53,7 @@ const LoginSchema = z.object({
 
 async function registerLegacyPasswordRoutes(app, authRateLimit) {
   app.post('/register', authRateLimit, async (req, reply) => {
-    if (process.env.LEGACY_AUTH_ENABLED === 'false') {
+    if (!legacyAuthEnabled()) {
       return reply.status(410).send({
         error: 'legacy_auth_disabled',
         message: 'Password authentication has been replaced by passkeys.',
@@ -66,10 +68,18 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       });
     }
 
-    const email = parsed.data.email.trim().toLowerCase();
     const { password } = parsed.data;
-    const emailHash = createEmailHash(email);
+    const kemPublicKey = parsed.data.kemPublicKey;
+    if (!validatePublicKey(kemPublicKey)) {
+      return reply.status(400).send({ error: 'validation_error', message: 'Invalid kemPublicKey.' });
+    }
+    const deviceId = req.headers['x-device-id'];
+    if (typeof deviceId !== 'string' || !deviceId.trim() || deviceId.length > 255) {
+      return reply.status(400).send({ error: 'validation_error', message: 'X-Device-Id header is required.' });
+    }
 
+    const email = parsed.data.email.trim().toLowerCase();
+    const emailHash = createEmailHash(email);
     const existing = await Account.findOne({ emailHmac: emailHash }).lean();
     if (existing) {
       app.recordSecurityEvent(req, 'register_conflict', { emailDomain: email.split('@')[1] ?? null });
@@ -82,39 +92,39 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
     const kdfSalt = require('crypto').randomBytes(32).toString('hex');
     const emailSealed = await mlkem.encryptMetadata(email);
-
-    const kemPublicKey = parsed.data.kemPublicKey;
-    if (kemPublicKey && !validatePublicKey(kemPublicKey)) {
-      return reply.status(400).send({ error: 'validation_error', message: 'Invalid kemPublicKey.' });
-    }
     const sanitizedUsername = sanitizeUsername(parsed.data.username);
-    const accountData = { emailHmac: emailHash, emailSealed, passwordHash, kdfSalt };
-    if (kemPublicKey) accountData.kemPublicKey = kemPublicKey;
-    if (sanitizedUsername) accountData.username = sanitizedUsername;
-    const account = await Account.create(accountData);
-
     const plan = isEnterpriseMode() ? 'enterprise' : 'free';
-    const storageQuotaBytes = isEnterpriseMode() ? getQuotaBytes('enterprise') : 0;
-    await Subscription.create({ accountId: account.id, plan, status: 'active', storageQuotaBytes, createdAt: new Date() });
+    const accountId = require('crypto').randomUUID();
+    const orgName = sanitizedUsername || email.split('@')[0];
+    const slugBase = orgName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'org';
+    const organizationSlug = `${slugBase}-${accountId.slice(0, 8)}`;
 
-    let orgId = null;
-    let defaultWorkspace = null;
-    if (plan !== 'free') {
-      orgId = require('crypto').randomUUID();
-      const orgName = account.username || email.split('@')[0];
-      const slugBase = orgName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'org';
-      const slug = `${slugBase}-${account.id.slice(0, 8)}`;
-
-      await Organization.create({ id: orgId, nameEncrypted: '', slug, createdAt: new Date() });
-      await OrgMember.create({ orgId, accountId: account.id, role: 'owner', createdAt: new Date() });
-      await OrgSubscription.create({ id: require('crypto').randomUUID(), orgId, plan, status: 'active', seats: 1, storageQuotaBytes, createdAt: new Date() });
-
-      defaultWorkspace = await Workspace.create({ nameEncrypted: '', ownerId: account.id, orgId, createdAt: new Date() });
-      await WorkspaceMember.create({ workspaceId: defaultWorkspace.id, accountId: account.id, role: 'owner', createdAt: new Date() });
-
-      // Initialize sync state for the new workspace so /sync/state doesn't 404
-      await createEmptyState(defaultWorkspace.id);
+    let created;
+    try {
+      created = await createSignupAccount({
+        accountId,
+        emailHash,
+        emailSealed,
+        passwordHash,
+        kdfSalt,
+        username: sanitizedUsername,
+        kemPublicKey,
+        deviceId,
+        plan,
+        organizationSlug,
+        workspaceId: parsed.data.workspaceId,
+      });
+    } catch (err) {
+      if (err.code === '23505') {
+        app.recordSecurityEvent(req, 'register_conflict', { emailDomain: email.split('@')[1] ?? null });
+        return reply.status(409).send({
+          error: 'registration_failed',
+          message: 'Unable to create Beaver Account with those details.',
+        });
+      }
+      throw err;
     }
+    const { account, organization, workspace: defaultWorkspace } = created;
 
     const token = await createSession(account.id, req);
 
@@ -141,21 +151,21 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
         username: profileUsername,
         emailHash: account.emailHmac,
       },
-      organization: orgId ? {
-        id: orgId,
-        nameEncrypted: '',
+      organization: organization ? {
+        id: organization.id,
+        nameEncrypted: organization.nameEncrypted,
         role: 'owner',
       } : null,
       workspace: defaultWorkspace ? {
         id: defaultWorkspace.id,
-        nameEncrypted: '',
+        nameEncrypted: defaultWorkspace.nameEncrypted,
         role: 'owner',
       } : null,
     });
   });
 
   app.post('/token', authRateLimit, async (req, reply) => {
-    if (process.env.LEGACY_AUTH_ENABLED === 'false') {
+    if (!legacyAuthEnabled()) {
       return reply.status(410).send({
         error: 'legacy_auth_disabled',
         message: 'Password authentication has been replaced by passkeys.',
@@ -286,7 +296,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       rateLimit: { max: parseInt(process.env.MFA_RATE_LIMIT_PER_MINUTE ?? '10', 10), timeWindow: '1 minute' },
     },
   }, async (req, reply) => {
-    if (process.env.LEGACY_AUTH_ENABLED === 'false') {
+    if (!legacyAuthEnabled()) {
       return reply.status(410).send({ error: 'legacy_auth_disabled', message: 'Password authentication has been replaced by passkeys.' });
     }
     const { challenge, mfaChallenge, code, recoveryCode } = req.body ?? {};
@@ -390,7 +400,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       rateLimit: { max: parseInt(process.env.PASSWORD_RESET_REQUEST_RATE_LIMIT_PER_MINUTE ?? '5', 10), timeWindow: '1 minute' },
     },
   }, async (req, reply) => {
-    if (process.env.LEGACY_AUTH_ENABLED === 'false') {
+    if (!legacyAuthEnabled()) {
       return reply.status(410).send({ error: 'legacy_auth_disabled', message: 'Password authentication has been replaced by passkeys.' });
     }
     const { email } = req.body ?? {};
@@ -424,7 +434,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       rateLimit: { max: parseInt(process.env.PASSWORD_RESET_COMPLETE_RATE_LIMIT_PER_MINUTE ?? '5', 10), timeWindow: '1 minute' },
     },
   }, async (req, reply) => {
-    if (process.env.LEGACY_AUTH_ENABLED === 'false') {
+    if (!legacyAuthEnabled()) {
       return reply.status(410).send({ error: 'legacy_auth_disabled', message: 'Password authentication has been replaced by passkeys.' });
     }
     const { token, password, newPassword } = req.body ?? {};

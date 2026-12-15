@@ -1,5 +1,8 @@
 'use strict';
 
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
+
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
 

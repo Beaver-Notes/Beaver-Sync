@@ -13,6 +13,7 @@ const {
   listDownloadableSnapshots,
 } = require('../repositories/syncWorkspaceState');
 const { requireWorkspaceMember, requireWorkspaceOwner } = require('../middleware/org');
+const { requireNoteAccess } = require('./yjs-sync');
 const { audit } = require('../lib/audit');
 const { query } = require('../db');
 const { advanceDocumentSyncState } = require('../persistence/yjs-queries');
@@ -26,7 +27,8 @@ const { assetStoreKey } = require('./assets-shared');
 
 const WorkspaceSchema = z.object({ workspaceId: z.string().min(1) });
 // Destructive reset must be explicit: a boolean confirmation plus the caller
-// typing the workspace id back, so a mis-aimed request cannot wipe a live vault.
+// typing the workspace id back, so a mis-aimed request cannot clear a live
+// workspace's sync state. Vault key params are kept so members can rejoin.
 const ResetSchema = WorkspaceSchema.extend({
   confirm: z.literal(true),
   confirmWorkspaceId: z.string().min(1),
@@ -55,6 +57,23 @@ const CompleteSchema = WorkspaceSchema.extend({
 
 function snapshotKeyFor(workspaceId, noteId, generation) {
   return `yjs/${workspaceId}/${noteId}/${generation}.yjs`;
+}
+
+function initializationSnapshotKeyFor(workspaceId, noteId, generation) {
+  return `yjs/${workspaceId}/${noteId}/${generation}-${crypto.randomUUID()}.yjs`;
+}
+
+function isInitializationSnapshotKeyFor(workspaceId, noteId, generation, key) {
+  if (key === snapshotKeyFor(workspaceId, noteId, generation)) return true;
+  const prefix = `yjs/${workspaceId}/${noteId}/${generation}-`;
+  const objectId = key.startsWith(prefix) ? key.slice(prefix.length) : '';
+  const uuid = objectId.endsWith('.yjs') ? objectId.slice(0, -4) : '';
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid);
+}
+
+function promotedSnapshotKeyFor(workspaceId, noteId, generation, body) {
+  const digest = crypto.createHash('sha256').update(body).digest('hex');
+  return `yjs/${workspaceId}/${noteId}/${generation}-${digest}.yjs`;
 }
 
 function validKeySegment(value) {
@@ -98,23 +117,33 @@ function documentState(row) {
 
 async function readState(workspaceId) {
   const state = await getStatus(workspaceId);
-  if (!state) return null;
   const docRows = await listDocuments(workspaceId);
   const documents = docRows.map(documentState);
   const vaultRow = await getVaultKeyParams(workspaceId);
+
+  // A workspace with journal rows but no `sync_workspace_state` row (created
+  // before every creation path provisioned it, or lost to a partial restore)
+  // used to answer 404 here. The client reads 404 as "brand-new or
+  // inaccessible workspace" and skips both the pull and the seed, so the
+  // workspace never reaches a second device and never recovers, even though
+  // `listDocuments` above proves it holds content. This route has already
+  // proved the caller is a member, so report the state an `empty` row carries;
+  // `/initialize/claim` re-provisions the missing row.
+  const status = state ? state.status : 'empty';
+  const generation = state ? state.generation : 0;
 
   // A claim that was never completed (e.g. the seeding device bailed before
   // `/initialize/complete`) leaves the workspace `initializing` with a stale
   // token. The server allows reclaiming it once the TTL lapses, so surface that
   // so clients can retry seeding instead of skipping forever.
-  const initializationExpired = state.status === 'initializing'
+  const initializationExpired = status === 'initializing'
     && (!state.initialization_expires_at
       || new Date(state.initialization_expires_at) <= new Date());
 
   return {
     workspaceId,
-    status: state.status,
-    generation: state.generation,
+    status,
+    generation,
     initializationExpired,
     documents,
     vault: vaultRow ? {
@@ -137,9 +166,10 @@ async function syncStateRoutes(app) {
     const { workspaceId } = parsed.data;
     await requireWorkspaceMember(req, reply, workspaceId);
     if (reply.sent) return;
-    const state = await readState(workspaceId);
-    if (!state) return reply.status(404).send({ error: 'not_found' });
-    return reply.send(state);
+    // `readState` always answers for a member's workspace: membership has been
+    // proved above, so a missing state row is reported as `empty` rather than as
+    // a 404 the client reads as "skip this workspace".
+    return reply.send(await readState(workspaceId));
   });
 
   app.post('/initialize/claim', protect, async (req, reply) => {
@@ -194,7 +224,7 @@ async function syncStateRoutes(app) {
         if (!validKeySegment(workspaceId) || !validKeySegment(document.noteId)) {
           return 'invalid_snapshot_key';
         }
-        if (document.snapshotKey !== snapshotKeyFor(workspaceId, document.noteId, generation)) {
+        if (!isInitializationSnapshotKeyFor(workspaceId, document.noteId, generation, document.snapshotKey)) {
           return 'invalid_snapshot_key';
         }
         return verifyObject(storage, document.snapshotKey, 'snapshot_missing');
@@ -228,6 +258,7 @@ async function syncStateRoutes(app) {
     const complete = await completeInitialization({ workspaceId, token, generation, documents, now });
     if (complete.error === 'expired_token') return reply.status(403).send({ error: 'initialization_token_expired' });
     if (complete.error === 'invalid_token') return reply.status(403).send({ error: 'invalid_initialization_token' });
+    if (complete.error === 'note_workspace_mismatch') return reply.status(409).send({ error: complete.error });
     if (complete.purged.length > 0) {
       // Same audit event as the push-path purge (routes/yjs-sync.js), so both
       // registration doors leave the same forensic trail.
@@ -263,7 +294,7 @@ async function syncStateRoutes(app) {
     if (!validKeySegment(workspaceId) || !validKeySegment(noteId)) {
       return reply.status(400).send({ error: 'invalid_snapshot_key' });
     }
-    const key = snapshotKeyFor(workspaceId, noteId, generation);
+    const key = initializationSnapshotKeyFor(workspaceId, noteId, generation);
     let body;
     try {
       body = Buffer.from(data, 'base64');
@@ -297,7 +328,25 @@ async function syncStateRoutes(app) {
   // never touching sync_workspace_state — so the client's compaction
   // upload works on a live workspace and the GC can retire the sealed
   // update rows this snapshot supersedes.
-  app.post('/snapshot-promote', protect, async (req, reply) => {
+  // A snapshot of a large note (many chapters, pasted documents) is tens of
+  // MB, so Fastify's 1 MiB default rejected every promote with `413 Payload
+  // Too Large`: the generation never advanced and each client pull re-applied
+  // the stale snapshot it could not decode.
+  const promoteBodyLimit = parseInt(
+    process.env.SNAPSHOT_PROMOTE_BODY_LIMIT_BYTES ?? '33554432',
+    10,
+  );
+
+  app.post('/snapshot-promote', {
+    ...protect,
+    bodyLimit: promoteBodyLimit,
+    config: {
+      security: {
+        allowedContentTypes: ['application/json'],
+        maxContentLength: promoteBodyLimit,
+      },
+    },
+  }, async (req, reply) => {
     const parsed = z.object({
       workspaceId: z.string().min(1),
       noteId: z.string().min(1),
@@ -317,7 +366,6 @@ async function syncStateRoutes(app) {
     if (!validKeySegment(workspaceId) || !validKeySegment(noteId)) {
       return reply.status(400).send({ error: 'invalid_snapshot_key' });
     }
-    const key = snapshotKeyFor(workspaceId, noteId, generation);
     let body;
     try {
       body = Buffer.from(data, 'base64');
@@ -327,6 +375,10 @@ async function syncStateRoutes(app) {
     } catch {
       return reply.status(400).send({ error: 'invalid_base64' });
     }
+    // Distinct snapshots that race for the same generation must not overwrite
+    // one another while the database conditionally chooses a single winner.
+    // Content-addressing keeps retries of the identical snapshot idempotent.
+    const key = promotedSnapshotKeyFor(workspaceId, noteId, generation, body);
 
     let previousSnapshotKey = null;
     try {
@@ -347,32 +399,40 @@ async function syncStateRoutes(app) {
       return reply.status(503).send({ error: 'snapshot_upload_failed' });
     }
 
+    let advance;
     try {
-      await advanceDocumentSyncState(workspaceId, noteId, generation, key, snapshotTs);
+      advance = await advanceDocumentSyncState(workspaceId, noteId, generation, key, snapshotTs);
     } catch {
-      // The snapshot bytes are already in R2 under this key; a retry
-      // re-puts the identical object (idempotent) and then records the
-      // generation, so this is safe to retry.
+      // The snapshot bytes are already in R2 under this content-addressed key;
+      // retrying the identical upload cannot overwrite a different snapshot.
       return reply.status(503).send({ error: 'snapshot_promote_failed' });
     }
+    if (advance.conflict) return reply.status(409).send({ error: 'note_workspace_mismatch' });
+    const advanced = advance.advanced;
 
-    // Retire the superseded generation only after the new one is recorded;
-    // readers resolve the key from sync_document_state, so the old object is
-    // unreachable dead weight that otherwise accumulates one file per
-    // compaction forever.
-    if (previousSnapshotKey && previousSnapshotKey !== key && typeof storage.del === 'function') {
-      try {
-        await storage.del(previousSnapshotKey);
-      } catch {
-        // An orphaned old generation is a leak, not an outage.
-      }
-    }
     const { rows } = await query(
-      'SELECT snapshot_generation FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+      'SELECT snapshot_generation, snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
       [workspaceId, noteId]
     );
-    const recorded = rows[0]?.snapshot_generation ?? generation;
-    return reply.send({ ok: true, workspaceId, noteId, generation: recorded, key });
+    const current = rows[0];
+    const recorded = current?.snapshot_generation ?? generation;
+    const recordedKey = current?.snapshot_key ?? key;
+
+    // Delete only objects which are no longer referenced by the authoritative
+    // row. A stale/equal-generation request must never delete the winner's blob.
+    if (typeof storage.del === 'function') {
+      const obsoleteKeys = new Set();
+      if (previousSnapshotKey && previousSnapshotKey !== recordedKey) obsoleteKeys.add(previousSnapshotKey);
+      if (!advanced && key !== recordedKey) obsoleteKeys.add(key);
+      for (const obsoleteKey of obsoleteKeys) {
+        try {
+          await storage.del(obsoleteKey);
+        } catch {
+          // An orphaned generation is a leak, not an outage.
+        }
+      }
+    }
+    return reply.send({ ok: true, workspaceId, noteId, generation: recorded, key: recordedKey });
   });
 
   app.post('/initialize/snapshot-urls', protect, async (req, reply) => {
@@ -406,7 +466,7 @@ async function syncStateRoutes(app) {
       if (!validKeySegment(workspaceId) || !validKeySegment(noteId)) {
         return reply.status(400).send({ error: 'invalid_snapshot_key', noteId });
       }
-      const key = snapshotKeyFor(workspaceId, noteId, generation);
+      const key = initializationSnapshotKeyFor(workspaceId, noteId, generation);
       const url = await storage.presignPut(key, 'application/octet-stream', 600);
       urls[noteId] = { url, key };
     }
@@ -439,8 +499,13 @@ async function syncStateRoutes(app) {
     }).strict().safeParse(req.body);
     if (!parsed.success) return reply.status(400).send({ error: 'validation_error', message: parsed.error.errors[0].message });
     const { workspaceId, noteIds } = parsed.data;
-    await requireWorkspaceMember(req, reply, workspaceId);
-    if (reply.sent) return;
+    const access = await requireNoteAccess(req, reply, workspaceId, noteIds, { write: false });
+    if (reply.sent || !access) return;
+    // The workspace meta document is not an individually shared note. An
+    // invitee must never use this exact-note endpoint to obtain it.
+    if (access === 'invited' && noteIds.includes('meta')) {
+      return reply.status(403).send({ error: 'not_workspace_member' });
+    }
 
     const storage = getObjectStorage();
     if (!storage || typeof storage.presignGet !== 'function') {
@@ -449,17 +514,8 @@ async function syncStateRoutes(app) {
 
     const rows = await listDownloadableSnapshots(workspaceId, noteIds);
 
-    const generation = rows[0]?.snapshot_generation ?? 0;
     const urls = {};
-    const presignPromises = [];
-    const noteIdsToSign = [];
-
-    for (const row of rows) {
-      noteIdsToSign.push(row.note_id);
-      presignPromises.push(storage.presignGet(row.snapshot_key, 600));
-    }
-
-    const presignedUrls = await Promise.all(presignPromises);
+    const presignedUrls = await Promise.all(rows.map((row) => storage.presignGet(row.snapshot_key, 600)));
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i];
       urls[row.note_id] = {
@@ -469,6 +525,16 @@ async function syncStateRoutes(app) {
       };
     }
 
+    // Keep workspace generation and storage-key metadata on the member-only
+    // path. Invitees get only the requested note's signed URL and its timestamp.
+    if (access === 'invited') {
+      const invitedUrls = Object.fromEntries(Object.entries(urls).map(([noteId, value]) => [
+        noteId,
+        { url: value.url, snapshotTs: value.snapshotTs },
+      ]));
+      return reply.send({ urls: invitedUrls });
+    }
+    const generation = rows[0]?.snapshot_generation ?? 0;
     return reply.send({ urls, generation });
   });
 }

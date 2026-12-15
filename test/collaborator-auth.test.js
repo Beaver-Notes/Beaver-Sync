@@ -7,6 +7,8 @@ const crypto = require('node:crypto');
 
 const repoRoot = path.resolve(__dirname, '..');
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.JWT_PRIVATE_KEY_PATH = path.join(repoRoot, 'keys/private.pem');
 process.env.JWT_PUBLIC_KEY_PATH = path.join(repoRoot, 'keys/public.pem');
 process.env.COOKIE_SECRET = 'test-cookie-secret-at-least-32-chars-long-e2e';

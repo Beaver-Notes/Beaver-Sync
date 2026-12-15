@@ -18,6 +18,7 @@ const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
 const { createSession } = require('../src/middleware/auth');
 const { hashPasswordResetToken } = require('../src/lib/crypto');
+const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
 
 let app;
 
@@ -30,7 +31,7 @@ test.before(async () => {
 test.after(async () => { await app.close(); await close(); });
 
 async function register(email) {
-  const res = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json' }, payload: { email, password: 'supersecret123' } });
+  const res = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' }, payload: { email, password: 'supersecret123', kemPublicKey: TEST_KEM_PUBLIC_KEY } });
   assert.equal(res.statusCode, 201, res.body);
   const body = res.json();
   return { id: body.user.id, token: body.token, email };
@@ -139,7 +140,7 @@ test('410 gating when LEGACY_AUTH_ENABLED false', async () => {
 // passkey credential must die with the reset too, while the account stays
 // usable by the new password.
 test('reset-complete strands refresh tokens and legacy JWTs', async () => {
-  const reg = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json' }, payload: { email: `strand2-${crypto.randomUUID()}@test.example`, password: 'supersecret123' } });
+  const reg = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' }, payload: { email: `strand2-${crypto.randomUUID()}@test.example`, password: 'supersecret123', kemPublicKey: TEST_KEM_PUBLIC_KEY } });
   assert.equal(reg.statusCode, 201);
   const refreshToken = reg.json().refreshToken;
   const accountId = reg.json().user.id;
@@ -187,7 +188,7 @@ test('reset-complete strands refresh tokens and legacy JWTs', async () => {
 // SC-3-02: password change keeps the CURRENT session's refresh family but
 // kills every other one, and revokes legacy JWTs account-wide.
 test('password change spares the current refresh family and strands the rest', async () => {
-  const reg = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json' }, payload: { email: `pwchange-${crypto.randomUUID()}@test.example`, password: 'supersecret123' } });
+  const reg = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' }, payload: { email: `pwchange-${crypto.randomUUID()}@test.example`, password: 'supersecret123', kemPublicKey: TEST_KEM_PUBLIC_KEY } });
   assert.equal(reg.statusCode, 201);
   const { token, refreshToken, user } = reg.json();
 

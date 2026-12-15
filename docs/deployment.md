@@ -166,6 +166,15 @@ STRIPE_PRICE_PRO_MONTHLY=
 STRIPE_PRICE_PRO_YEARLY=
 STRIPE_PRICE_TEAM_MONTHLY=
 STRIPE_PRICE_TEAM_YEARLY=
+# Set to 1 to let Stripe Tax compute VAT/sales tax on checkout. Requires
+# Stripe Tax activated AND tax registrations added in the dashboard for the
+# regions you sell in — without registrations, tax is silently 0. Test and
+# live mode are configured separately.
+STRIPE_AUTOMATIC_TAX=
+# Set to 1 to reject /billing/checkout-session with a clean 503 while
+# payments are off (client ships without purchase UI this release). Remove
+# the variable and recreate the container to re-enable checkout.
+BILLING_CHECKOUT_DISABLED=
 
 # ── Apple / Google IAP (omit to disable) ──────────────
 # Verification uses Apple's own cert chain and Google's Pub/Sub OIDC token;
@@ -206,6 +215,23 @@ Do not set `DATABASE_URL` here: `docker-compose.prod.yml` computes it from `POST
 Caddy terminates TLS on ports 80 and 443, so the droplet firewall and any DigitalOcean load balancer must allow both. Point DNS at the droplet before the first deploy so Caddy can obtain a certificate.
 
 Size the droplet at the 2 GB tier. The same compose files also carry per-service memory ceilings set deliberately below what each service could consume, so a leak in one process shows up as that container being killed instead of the whole host going under.
+
+### Granting plans without checkout
+
+While `BILLING_CHECKOUT_DISABLED=1` (or before Stripe is configured), accounts can
+still be granted a tier server-side — plans are read from subscription rows, not
+from Stripe. `PLAN_OVERRIDE` is dev/test-only and is ignored in production.
+
+```bash
+docker cp scripts/seed-test-tier.mjs beaver-sync-api:/app/scripts/
+docker compose exec api node scripts/seed-test-tier.mjs team you@example.com 'YourPassword'
+```
+
+With an explicit plan argument this creates the account if needed and grants or
+upgrades the tier (personal subscription upsert + org/workspace provisioning);
+without one it only re-runs provisioning. Paid entitlements reach the client
+through `GET /plans` (`plan`, `flags`, `quotaBytes`, `historyDays`), so the change
+applies on the next app sync — no rebuild needed.
 
 ### GitHub Actions
 

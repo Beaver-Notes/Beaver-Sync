@@ -597,7 +597,7 @@ async function accountRoutes(app) {
       expiresInSeconds: EXPORT_URL_TTL,
       objectCount: exportKeys.length,
       sizeBytes,
-      note: 'This export URL will expire and the archive will be deleted automatically.',
+      note: 'This export URL will expire; download the archive before then. The archive itself is not deleted automatically and stays in storage until your account is deleted.',
     });
   });
 }

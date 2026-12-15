@@ -16,6 +16,7 @@ process.env.LEGACY_AUTH_ENABLED = 'true';
 const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
+const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
 
 let app;
 
@@ -35,8 +36,8 @@ async function registerAccount(email) {
   const res = await app.inject({
     method: 'POST',
     url: '/auth/register',
-    headers: { 'content-type': 'application/json' },
-    payload: { email, password: 'supersecret123' },
+    headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' },
+    payload: { email, password: 'supersecret123', kemPublicKey: TEST_KEM_PUBLIC_KEY },
   });
   assert.equal(res.statusCode, 201, `register failed: ${res.body}`);
   const body = res.json();

@@ -45,7 +45,7 @@ test.before(async () => {
   await setupTestDb();
   await cleanTestDb();
 
-  for (const id of ['acct-a', 'acct-b', 'acct-c']) {
+  for (const id of ['acct-a', 'acct-b', 'acct-c', 'acct-d']) {
     await query('INSERT INTO accounts (id, email_hmac, created_at) VALUES ($1, $2, $3)', [
       id,
       `${id}-email`,
@@ -155,4 +155,43 @@ test('publish is idempotent and refuses to rewrite an existing account vault', a
   const read = await app.inject({ method: 'GET', url, headers });
   assert.equal(read.statusCode, 200);
   assert.equal(read.json().keyParams, 'blob-c');
+});
+
+function keyParams(saltHex, cipher) {
+  return JSON.stringify({
+    version: 4,
+    kdf: 'argon2id',
+    saltHex,
+    argon2MemoryKib: 131072,
+    argon2Iterations: 3,
+    argon2Parallelism: 4,
+    wrappedItemsKey: { nonce: '0102030405060708090a0b0c', cipher },
+  });
+}
+
+test('allows a passphrase rewrap of the same vault but refuses a different vault', async (t) => {
+  const app = await buildApp();
+  t.after(async () => {
+    await app.close();
+  });
+  const session = await createSession('acct-d', { headers: {} });
+  const headers = headersFor(app, session);
+  const url = '/vault/account/key-params';
+  const original = keyParams('aa'.repeat(32), 'old-cipher');
+  const rewrapped = keyParams('aa'.repeat(32), 'new-cipher');
+  const differentVault = keyParams('bb'.repeat(32), 'other-cipher');
+
+  const published = await app.inject({ method: 'PUT', url, headers, payload: { keyParams: original } });
+  assert.equal(published.statusCode, 200);
+
+  const rewrap = await app.inject({ method: 'PUT', url, headers, payload: { keyParams: rewrapped } });
+  assert.equal(rewrap.statusCode, 200);
+
+  const read = await app.inject({ method: 'GET', url, headers });
+  assert.equal(read.statusCode, 200);
+  assert.equal(read.json().keyParams, rewrapped);
+
+  const conflict = await app.inject({ method: 'PUT', url, headers, payload: { keyParams: differentVault } });
+  assert.equal(conflict.statusCode, 409);
+  assert.equal(conflict.json().error, 'vault_already_exists');
 });

@@ -9,6 +9,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.SESSION_HMAC_KEY = 'test-session-hmac-key-at-least-32-characters-long';
 
 const {

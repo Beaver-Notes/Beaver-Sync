@@ -7,6 +7,8 @@ const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.JWT_PRIVATE_KEY_PATH = path.join(repoRoot, 'keys/private.pem');
 process.env.JWT_PUBLIC_KEY_PATH = path.join(repoRoot, 'keys/public.pem');
 process.env.COOKIE_SECRET = 'test-cookie-secret-at-least-32-chars-long';
@@ -20,22 +22,25 @@ const { query, getPool } = require('../src/db/postgres');
 const Y = require('yjs');
 const r2 = require('../src/services/r2');
 
-let origPut, origStat, origGet;
+let origPut, origStat, origGet, origDel;
 
 function stubR2() {
   const store = new Map();
   origPut = r2.put;
   origStat = r2.stat;
   origGet = r2.get;
+  origDel = r2.del;
   r2.put = async (key, body) => { store.set(key, Buffer.isBuffer(body) ? body : Buffer.from(body)); };
   r2.stat = async (key) => store.has(key) ? { sizeBytes: store.get(key).length } : null;
   r2.get = async (key) => store.has(key) ? store.get(key) : null;
+  r2.del = async (key) => { store.delete(key); };
   return store;
 }
 function restoreR2() {
   if (origPut) r2.put = origPut;
   if (origStat) r2.stat = origStat;
   if (origGet) r2.get = origGet;
+  if (origDel) r2.del = origDel;
 }
 
 async function seedWorkspaceWithPlan(wsId, ownerId, plan) {
@@ -72,53 +77,37 @@ test('getIntervalMs respects env 0=off', async () => {
   delete process.env.YJS_GC_INTERVAL_MS;
 });
 
-test('compaction correctness: doc reconstructs identically pre/post', async () => {
+test('GC retains aged plaintext rows because only clients can create readable snapshot envelopes', async () => {
   await cleanTestDb();
   const r2Store = stubR2();
   const wsId = 'ws-gc-correct-' + crypto.randomUUID().slice(0,6);
   const owner = 'acct-gc-correct-' + crypto.randomUUID().slice(0,6);
-  await seedWorkspaceWithPlan(wsId, owner, 'free'); // free => cutoff now => all aged => will be compacted
+  await seedWorkspaceWithPlan(wsId, owner, 'free');
 
-  // Create 3 Yjs updates via Yjs
   const noteId = 'note-compact';
   for (let i = 0; i < 3; i++) {
-    const doc = new Y.Doc();
-    doc.getText('t').insert(0, `hello-${i}-`);
-    const upd = Y.encodeStateAsUpdate(doc);
-    // Use old created_at so GC treats as aged (free tier cutoff = now)
     const oldCreated = new Date(Date.now() - 100_000).toISOString();
     const ts = 1000 + i;
-    await query('INSERT INTO yjs_doc_updates (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)', [`id-correct-${i}-${crypto.randomUUID()}`, wsId, noteId, upd, 0, 'dev-a', i+1, ts, oldCreated]);
+    await query('INSERT INTO yjs_doc_updates (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)', [
+      `id-correct-${i}-${crypto.randomUUID()}`, wsId, noteId,
+      yUpdateFor(new Y.Doc(), `hello-${i}-`), 0, 'dev-a', i + 1, ts, oldCreated,
+    ]);
   }
 
-  // capture pre-GC reconstruction
-  const preRows = (await query('SELECT update_data FROM yjs_doc_updates WHERE workspace_id=$1 AND note_id=$2 ORDER BY ts ASC', [wsId, noteId])).rows;
-  const preDoc = new Y.Doc();
-  for (const r of preRows) Y.applyUpdate(preDoc, r.update_data);
-  const preText = preDoc.getText('t').toString();
-
   const { runGc } = require('../src/jobs/yjs-gc');
-  const res = await runGc({ now: Date.now() });
-  assert.ok(res.docsCompacted >= 1, `expected compacted >=1 got ${res.docsCompacted}`);
-  assert.ok(res.bytesReclaimed !== 0 || res.docsCompacted>0);
+  const result = await runGc({ now: Date.now() });
+  const remaining = await query('SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE workspace_id=$1 AND note_id=$2', [wsId, noteId]);
+  const state = await query('SELECT snapshot_key FROM sync_document_state WHERE workspace_id=$1 AND note_id=$2', [wsId, noteId]);
 
-  // After GC, reconstruct via snapshot + tail
-  const snapRow = (await query('SELECT snapshot_key FROM sync_document_state WHERE workspace_id=$1 AND note_id=$2', [wsId, noteId])).rows[0];
-  assert.ok(snapRow?.snapshot_key, 'snapshot_key should exist');
-  const snapData = r2Store.get(snapRow.snapshot_key);
-  assert.ok(snapData, 'snapshot should be in r2 store');
-  const tailRows = (await query('SELECT update_data FROM yjs_doc_updates WHERE workspace_id=$1 AND note_id=$2 ORDER BY ts ASC', [wsId, noteId])).rows;
-  const postDoc = new Y.Doc();
-  // snapshot is Yjs encoded state
-  try { Y.applyUpdate(postDoc, snapData); } catch { for (const b of [snapData]) Y.applyUpdate(postDoc, b); }
-  for (const r of tailRows) Y.applyUpdate(postDoc, r.update_data);
-  const postText = postDoc.getText('t').toString();
-  assert.equal(postText, preText, 'doc should reconstruct identically pre/post');
-
+  assert.equal(result.docsCompacted, 0);
+  assert.equal(result.notesSkipped, 3);
+  assert.equal(remaining.rows[0].count, 3, 'GC must retain the journal rather than publish a raw, unreadable snapshot');
+  assert.equal(state.rows.length, 0, 'GC must not create a snapshot mapping without a client-sealed envelope');
+  assert.equal(r2Store.size, 0, 'GC must not publish raw Yjs bytes as a snapshot object');
   restoreR2();
 });
 
-test('tier cutoff respected: free deletes aged, enterprise retains', async () => {
+test('tier cutoff identifies aged rows but GC retains them without client snapshot proof', async () => {
   await cleanTestDb();
   const r2Store = stubR2();
 
@@ -143,12 +132,14 @@ test('tier cutoff respected: free deletes aged, enterprise retains', async () =>
   }
 
   const { runGc } = require('../src/jobs/yjs-gc');
-  await runGc({ now: Date.now() });
+  const result = await runGc({ now: Date.now() });
 
   const freeCount = (await query('SELECT COUNT(*)::int AS c FROM yjs_doc_updates WHERE workspace_id=$1', [wsFree])).rows[0].c;
   const entCount = (await query('SELECT COUNT(*)::int AS c FROM yjs_doc_updates WHERE workspace_id=$1', [wsEnt])).rows[0].c;
-  assert.equal(freeCount, 0, 'free tier aged rows should be pruned (snapshot holds them)');
-  assert.equal(entCount, 2, 'enterprise should retain all (cutoff 0)');
+  assert.equal(freeCount, 2, 'free tier journal rows remain until a client-sealed snapshot proves coverage');
+  assert.equal(entCount, 2, 'enterprise rows remain (cutoff 0)');
+  assert.equal(result.docsCompacted, 0);
+  assert.equal(result.notesSkipped, 2, 'only the aged free-tier rows are counted as skipped');
 
   restoreR2();
 });
@@ -176,11 +167,40 @@ test('advisory lock prevents concurrent double-compaction (global lock)', async 
     await client.query('SELECT pg_advisory_unlock($1)', [GC_ADVISORY_KEY]);
     client.release();
   }
-  // Now run again should succeed
+  // The unlocked pass runs, but keeps the row until a client-sealed snapshot can prove coverage.
   const res2 = await runGc({ now: Date.now() });
   assert.ok(!res2.skipped, 'should run after lock released');
+  assert.equal(res2.docsCompacted, 0);
+  assert.equal(res2.notesSkipped, 1);
   const cnt2 = (await query('SELECT COUNT(*)::int AS c FROM yjs_doc_updates WHERE workspace_id=$1', [wsId])).rows[0].c;
-  assert.equal(cnt2, 0);
+  assert.equal(cnt2, 1);
+
+  restoreR2();
+});
+
+test('GC migrates legacy yjs_documents into the journal before sweeping them', async () => {
+  await cleanTestDb();
+  stubR2();
+  const wsId = 'ws-legacy-migration';
+  const owner = 'acct-legacy-migration';
+  await seedWorkspaceWithPlan(wsId, owner, 'pro');
+  const docName = `workspace:${wsId}:note:legacy-note`;
+  await query(
+    'INSERT INTO yjs_documents (doc_name, blob, updated_at) VALUES ($1,$2,$3)',
+    [docName, Buffer.from('legacy-encrypted-update'), new Date().toISOString()]
+  );
+
+  const { runGc } = require('../src/jobs/yjs-gc');
+  await runGc({ now: Date.now() });
+
+  const journal = await query(
+    'SELECT update_data FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2',
+    [wsId, 'legacy-note']
+  );
+  assert.equal(journal.rows.length, 1, 'legacy blob must be folded into the journal before deletion');
+  assert.equal(Buffer.from(journal.rows[0].update_data).toString(), 'legacy-encrypted-update');
+  const remaining = await query('SELECT COUNT(*)::int AS c FROM yjs_documents');
+  assert.equal(remaining.rows[0].c, 0, 'migrated row must then be swept');
 
   restoreR2();
 });
@@ -241,5 +261,91 @@ test('GC never deletes an encrypted note nor publishes a snapshot it cannot buil
   assert.equal(state?.snapshot_key ?? null, null, 'GC must not publish a snapshot it failed to build');
   assert.deepEqual([...r2Store.keys()].filter((k) => k.startsWith('yjs/')), [], 'no snapshot object may be written');
 
+  restoreR2();
+});
+
+
+test('GC retains encrypted updates unless the recorded snapshot is proven to cover them', async () => {
+  await cleanTestDb();
+  const r2Store = stubR2();
+  const wsId = 'ws-gc-snapshot-gap-' + crypto.randomUUID().slice(0, 6);
+  const owner = 'acct-gc-snapshot-gap-' + crypto.randomUUID().slice(0, 6);
+  await seedWorkspaceWithPlan(wsId, owner, 'free');
+
+  const noteId = 'note-snapshot-gap';
+  const snapshotKey = `yjs/${wsId}/${noteId}/1.yjs`;
+  const staleSnapshot = Buffer.from('snapshot-before-update');
+  r2Store.set(snapshotKey, staleSnapshot);
+  await query(
+    `INSERT INTO sync_document_state
+       (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+     VALUES ($1, $2, 1, $3, 0, 0, $4)`,
+    [wsId, noteId, snapshotKey, new Date().toISOString()]
+  );
+
+  const createdAt = new Date(Date.now() - 100_000).toISOString();
+  await query(
+    `INSERT INTO yjs_doc_updates
+       (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at)
+     VALUES ($1, $2, $3, $4, 1, $5, 1, $6, $7)`,
+    [`snapshot-gap-${crypto.randomUUID()}`, wsId, noteId, Buffer.from('sealed-update-not-in-snapshot'), 'editor-device', Date.now() - 100_000, createdAt]
+  );
+
+  const { runGc } = require('../src/jobs/yjs-gc');
+  await runGc({ now: Date.now() });
+
+  const remaining = await query(
+    'SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2',
+    [wsId, noteId]
+  );
+  assert.equal(remaining.rows[0].count, 1, 'a generation number alone cannot prove encrypted-update coverage');
+  assert.deepEqual(r2Store.get(snapshotKey), staleSnapshot, 'GC must not treat the pre-existing snapshot as a replacement');
+  restoreR2();
+});
+
+
+
+test('GC retains plaintext journal rows because it cannot publish the encrypted snapshot envelope clients require', async () => {
+  await cleanTestDb();
+  const r2Store = stubR2();
+  const wsId = 'ws-gc-envelope-' + crypto.randomUUID().slice(0, 6);
+  const owner = 'acct-gc-envelope-' + crypto.randomUUID().slice(0, 6);
+  await seedWorkspaceWithPlan(wsId, owner, 'free');
+
+  const noteId = 'note-gc-envelope';
+  const snapshotKey = `yjs/${wsId}/${noteId}/1.yjs`;
+  const clientEnvelope = Buffer.from(JSON.stringify({ v: 5, meta: {}, iv: 'client-iv', enc: 'sealed-state' }));
+  r2Store.set(snapshotKey, clientEnvelope);
+  await query(
+    `INSERT INTO sync_document_state
+       (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+     VALUES ($1, $2, 1, $3, 0, 0, $4)`,
+    [wsId, noteId, snapshotKey, new Date().toISOString()]
+  );
+
+  const createdAt = new Date(Date.now() - 100_000).toISOString();
+  await query(
+    `INSERT INTO yjs_doc_updates
+       (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at)
+     VALUES ($1, $2, $3, $4, 0, 'legacy-device', 1, 1, $5)`,
+    [`legacy-${crypto.randomUUID()}`, wsId, noteId, yUpdateFor(new Y.Doc(), 'legacy update'), createdAt]
+  );
+
+  const { runGc } = require('../src/jobs/yjs-gc');
+  const result = await runGc({ now: Date.now() });
+
+  const remaining = await query(
+    'SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2',
+    [wsId, noteId]
+  );
+  const state = await query(
+    'SELECT snapshot_generation, snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    [wsId, noteId]
+  );
+  assert.equal(result.docsCompacted, 0, 'server-generated plaintext Yjs snapshots are not valid client snapshot envelopes');
+  assert.equal(remaining.rows[0].count, 1, 'the legacy journal row remains the readable source of truth');
+  assert.deepEqual(state.rows[0], { snapshot_generation: 1, snapshot_key: snapshotKey });
+  assert.deepEqual(r2Store.get(snapshotKey), clientEnvelope, 'GC must not replace or delete a client-encrypted snapshot');
+  assert.deepEqual([...r2Store.keys()], [snapshotKey], 'GC must not publish a raw Yjs object as a downloadable snapshot');
   restoreR2();
 });

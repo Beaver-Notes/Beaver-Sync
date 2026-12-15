@@ -2,11 +2,12 @@
 
 const { query, transaction } = require('../db');
 const { reconcileNoteOwnership } = require('./noteClaims');
+const { lockNoteBindings, findNoteBindingConflicts } = require('../persistence/note-binding');
 
-async function createEmptyState(workspaceId) {
+async function createEmptyState(workspaceId, updatedAt) {
   await query(
     'INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
-    [workspaceId, 'empty', 0, new Date().toISOString()]
+    [workspaceId, 'empty', 0, updatedAt ?? new Date().toISOString()]
   );
 }
 
@@ -40,6 +41,12 @@ async function getVaultKeyParams(workspaceId) {
 }
 
 async function claimInitialization({ workspaceId, token, expiresAt, now }) {
+  // A workspace whose `sync_workspace_state` row was never provisioned (created
+  // before every creation path wrote it, or lost to a partial restore) can never
+  // claim: the UPDATE below matches no row and the route answers 409 for a
+  // workspace that is genuinely uninitialized. `readState` reports such a
+  // workspace as `empty`, so provision the row it implies before claiming.
+  await createEmptyState(workspaceId, now);
   const result = await query(`
     UPDATE sync_workspace_state
     SET status = 'initializing', initialization_token = $1, initialization_expires_at = $2, updated_at = $3
@@ -71,6 +78,10 @@ async function completeInitialization({ workspaceId, token, generation, document
     const state = rows[0];
     if (!state || state.initialization_token !== token) return { error: 'invalid_token', purged: [] };
     if (!state.initialization_expires_at || state.initialization_expires_at <= now) return { error: 'expired_token', purged: [] };
+
+    const bindingIds = await lockNoteBindings(client, documents.map((document) => document.noteId));
+    const conflicts = await findNoteBindingConflicts(client, workspaceId, bindingIds);
+    if (conflicts.size > 0) return { error: 'note_workspace_mismatch', purged: [] };
 
     // Documents newly mapped to this workspace are becoming server-known here;
     // purge any collaboration row squatted while they were unpushed. The
@@ -139,7 +150,7 @@ async function resetState({ workspaceId, now }) {
     `, [now, workspaceId]);
     await client.query('DELETE FROM sync_document_state WHERE workspace_id = $1', [workspaceId]);
     await client.query('DELETE FROM yjs_doc_updates WHERE workspace_id = $1', [workspaceId]);
-    await client.query('DELETE FROM vault_key_params WHERE workspace_id = $1', [workspaceId]);
+    // Keep vault_key_params: members need them to rejoin after a reset.
   });
 }
 

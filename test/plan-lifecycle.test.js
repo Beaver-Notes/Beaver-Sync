@@ -269,7 +269,7 @@ test('yjs pull-batch is not clamped for enterprise plans', async (t) => {
   assert.equal(updates.length, 2);
 });
 
-test('free signup skips org + workspace provisioning', async (t) => {
+test('free signup creates a ready personal workspace without an org', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
   const email = `free-${crypto.randomBytes(4).toString('hex')}@test.example`;
@@ -277,13 +277,17 @@ test('free signup skips org + workspace provisioning', async (t) => {
   const res = await app.inject({
     method: 'POST',
     url: '/auth/register',
-    headers: { 'content-type': 'application/json' },
-    payload: { email, password: 'super-secure-password-123' },
+    headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' },
+    payload: { email, password: 'super-secure-password-123', kemPublicKey: 'ab'.repeat(1184) },
   });
 
   assert.equal(res.statusCode, 201);
   const body = res.json();
   assert.equal(body.organization, null);
-  assert.equal(body.workspace, null);
+  assert.ok(body.workspace?.id);
+  assert.equal((await models.Workspace.find({ ownerId: body.user.id }).lean()).length, 1);
+  assert.equal((await models.WorkspaceMember.find({ accountId: body.user.id }).lean()).length, 1);
+  const state = await query('SELECT status FROM sync_workspace_state WHERE workspace_id = $1', [body.workspace.id]);
+  assert.equal(state.rows[0]?.status, 'empty');
   assert.equal((await models.Organization.find({}).lean()).filter((o) => o.slug && o.slug.startsWith('free-')).length, 0);
 });

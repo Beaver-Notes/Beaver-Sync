@@ -5,6 +5,7 @@ const r2 = require('../services/r2');
 const { Account, Workspace, WorkspaceMember, WorkspaceInvite, OrgMember, OrgSubscription, Subscription } = require('../models');
 const { createEmptyState } = require('../repositories/syncWorkspaceState');
 const { audit } = require('../lib/audit');
+const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 const { sendWorkspaceInviteEmail } = require('../email');
 const { isFreePlan, resolvePlanForAccount, getFlags } = require('../lib/plans');
 const { isEnterpriseMode } = require('../lib/license');
@@ -15,6 +16,7 @@ const { addRecipientsIfAbsent, listEnvelopes, orderEnvelopes, selectScalarEnvelo
 const { wrapForRecipient, validatePublicKey } = require('../lib/recipient-wrap');
 const { emailVerificationFields } = require('../lib/email-verification');
 const { query } = require('../db/postgres');
+const { ensurePersonalWorkspace } = require('../lib/account-workspace-lifecycle');
 
 const EMOJI_ALLOWLIST = Object.freeze([
   '📁', '📂', '🗂️', '📋', '📝', '📄', '📃', '📑', '📦', '🎒',
@@ -55,8 +57,7 @@ function validateEmoji(emoji) {
 function validateColor(color) {
   if (!color || typeof color !== 'string') return null;
   const trimmed = color.trim();
-  if (!/^#[0-9A-Fa-f]{6}$/.test(trimmed)) return null;
-  if (!COLOR_SWATCHES.includes(trimmed.toLowerCase())) return null;
+  if (!/^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/.test(trimmed)) return null;
   return trimmed.toLowerCase();
 }
 
@@ -157,7 +158,7 @@ async function workspaceRoutes(app) {
     if (color !== undefined) {
       validatedColor = validateColor(color);
       if (!validatedColor) {
-        return reply.status(400).send({ error: 'validation_error', message: 'Invalid color. Must be a valid hex color from the swatch palette.' });
+        return reply.status(400).send({ error: 'validation_error', message: 'Invalid color. Must be a 3-, 6-, or 8-digit hex color.' });
       }
     }
 
@@ -212,36 +213,10 @@ async function workspaceRoutes(app) {
   // gate (sync and history keep their own gates), with the owner membership row
   // and empty sync state the rest of the stack expects.
   async function ensureDefaultWorkspace(accountId) {
-    const owned = await Workspace.countDocuments({ ownerId: accountId });
-    if (owned > 0) return null;
-    const existingMembership = await WorkspaceMember.findOne({ accountId }).lean();
-    if (existingMembership) return null;
-
-    const workspace = await Workspace.create({
-      nameEncrypted: 'Personal',
-      ownerId: accountId,
-      orgId: null,
-      vaultWrappedKeys: null,
-      emoji: DEFAULT_EMOJI,
-      color: DEFAULT_COLOR,
-      createdAt: new Date(),
-    });
-    await WorkspaceMember.create({
-      workspaceId: workspace.id,
-      accountId,
-      role: 'owner',
-      createdAt: new Date(),
-    });
-    try {
-      await createEmptyState(workspace.id);
-    } catch (err) {
-      app.log.warn({ err, workspaceId: workspace.id }, 'default workspace state init failed');
-    }
-    // Key provisioning is NOT done here: on every paid signup the workspace was
-    // already created during signup, so the guards above short-circuit and this
-    // path never runs. provisionSessionWorkspaceKeys covers both cases and keys
-    // the envelope to the calling device so selectScalarEnvelope can return it.
-    return workspace;
+    // The account-scoped advisory lock serializes legacy lazy initialization
+    // with paid upgrades. Workspace, owner membership, and empty sync state are
+    // repaired/created atomically; key fan-out remains add-only below.
+    return ensurePersonalWorkspace(accountId);
   }
 
   // The client writes and reads note-key envelopes as {kemCt, iv, ct} with
@@ -299,6 +274,21 @@ async function workspaceRoutes(app) {
       const envelopes = await listEnvelopes(workspaceId);
       if (envelopes.length > 0) {
         app.log.info({ workspaceId }, 'workspace key mint skipped: envelope already exists');
+        continue;
+      }
+      // And only when this account is the workspace's sole member. A mint in a
+      // shared workspace would hand this device a key no other member can ever
+      // obtain — and because provision writes are add-only, that stray row would
+      // also block the real key from ever reaching this device again. The
+      // zero-envelope state of a shared workspace (e.g. the key holder rotated
+      // its keypair, auth.js drops its rows) is repaired by re-provisioning the
+      // key this account already holds, never by minting a competing one.
+      const otherMembers = await WorkspaceMember.countDocuments({
+        workspaceId,
+        accountId: { $ne: accountId },
+      });
+      if (otherMembers > 0) {
+        app.log.info({ workspaceId }, 'workspace key mint skipped: workspace has other members');
         continue;
       }
       // A fresh key per workspace: never reuse one workspace key across two.
@@ -396,38 +386,57 @@ async function workspaceRoutes(app) {
       return reply.status(403).send({ error: 'insufficient_permissions', message: 'Only owners or admins can update workspaces.' });
     }
 
-    const { nameEncrypted, emoji, color } = req.body ?? {};
+    const { nameEncrypted, emoji, color, vaultWrappedKeys } = req.body ?? {};
     const hasName = nameEncrypted && typeof nameEncrypted === 'string' && nameEncrypted.length > 0 && nameEncrypted.length <= 8192;
     const validatedEmoji = emoji !== undefined ? validateEmoji(emoji) : null;
     const validatedColor = color !== undefined ? validateColor(color) : null;
     const hasEmoji = emoji !== undefined && validatedEmoji !== null;
     const hasColor = color !== undefined && validatedColor !== null;
+    // Optional AEK-wrapped workspace key envelope. A workspace provisioned
+    // before this account had a vault key carries device envelopes only, so a
+    // reinstall leaves its key unreachable; the owner's first key-holding
+    // device publishes this copy and every later device recovers from it.
+    const hasVaultWrappedKeys = vaultWrappedKeys !== undefined
+      && typeof vaultWrappedKeys === 'string'
+      && vaultWrappedKeys.length > 0
+      && vaultWrappedKeys.length <= 8192;
 
-    if (!hasName && !hasEmoji && !hasColor) {
-      return reply.status(400).send({ error: 'validation_error', message: 'At least one of nameEncrypted, emoji, or color is required.' });
+    if (!hasName && !hasEmoji && !hasColor && !hasVaultWrappedKeys) {
+      return reply.status(400).send({ error: 'validation_error', message: 'At least one of nameEncrypted, emoji, color, or vaultWrappedKeys is required.' });
     }
     if (emoji !== undefined && !hasEmoji) {
       return reply.status(400).send({ error: 'validation_error', message: 'Invalid emoji. Must be from allowlist or a single Unicode emoji codepoint.' });
     }
     if (color !== undefined && !hasColor) {
-      return reply.status(400).send({ error: 'validation_error', message: 'Invalid color. Must be a valid hex color from the swatch palette.' });
+      return reply.status(400).send({ error: 'validation_error', message: 'Invalid color. Must be a 3-, 6-, or 8-digit hex color.' });
+    }
+    if (vaultWrappedKeys !== undefined && !hasVaultWrappedKeys) {
+      return reply.status(400).send({ error: 'validation_error', message: 'vaultWrappedKeys must be a non-empty string.' });
+    }
+    // Write-once: never replace an envelope that already wraps the vault's
+    // workspace key with a different one (it would strand the vault), exactly
+    // like the 409 the create path raises for a competing vault.
+    if (hasVaultWrappedKeys && workspace.vaultWrappedKeys && workspace.vaultWrappedKeys !== vaultWrappedKeys) {
+      return reply.status(409).send({ error: 'vault_wrapped_keys_exists', message: 'This workspace already has a vault-wrapped key envelope.' });
     }
 
     const update = {};
     if (hasName) update.nameEncrypted = nameEncrypted;
     if (hasEmoji) update.emoji = validatedEmoji;
     if (hasColor) update.color = validatedColor;
+    if (hasVaultWrappedKeys) update.vaultWrappedKeys = vaultWrappedKeys;
 
     await Workspace.updateOne({ _id: workspaceId }, { $set: update });
 
     // Fetch updated workspace to return full state
-    const updated = await Workspace.findById(workspaceId, { emoji: 1, color: 1, nameEncrypted: 1 }).lean();
+    const updated = await Workspace.findById(workspaceId, { emoji: 1, color: 1, nameEncrypted: 1, vaultWrappedKeys: 1 }).lean();
+    const storedVaultWrappedKeys = updated.vaultWrappedKeys ?? null;
 
-    const action = hasName ? 'workspace_renamed' : 'workspace_decorated';
+    const action = hasName ? 'workspace_renamed' : hasVaultWrappedKeys ? 'workspace_vault_keys_published' : 'workspace_decorated';
     app.log.info({ workspaceId, userId: req.userId, ...update }, 'Workspace updated');
     audit(req, action, { workspaceId, ...update });
 
-    return reply.send({ id: workspaceId, nameEncrypted: updated.nameEncrypted, emoji: updated.emoji, color: updated.color });
+    return reply.send({ id: workspaceId, nameEncrypted: updated.nameEncrypted, emoji: updated.emoji, color: updated.color, vaultWrappedKeys: storedVaultWrappedKeys });
   });
 
   app.delete('/:id', {
@@ -606,6 +615,7 @@ async function workspaceRoutes(app) {
     if (result.deletedCount === 0) {
       return reply.status(404).send({ error: 'not_found', message: 'Member not found in this workspace.' });
     }
+    emitWebhookEvent('workspace.member_removed', { accountId: req.userId, workspaceId, memberId: targetUserId });
 
     const { WorkspaceKey } = require('../models');
     await WorkspaceKey.deleteMany({ workspaceId, userId: targetUserId });
@@ -700,6 +710,7 @@ async function workspaceRoutes(app) {
     }
     try {
       await WorkspaceMember.create({ workspaceId: invite.workspaceId, accountId: req.userId, role: invite.role, createdAt: new Date() });
+      emitWebhookEvent('workspace.member_added', { accountId: req.userId, workspaceId: invite.workspaceId, memberId: req.userId, role: invite.role });
     } catch (e) {
       // The membership insert failed: return the consumed use so a transient
       // failure does not burn a limited invite.

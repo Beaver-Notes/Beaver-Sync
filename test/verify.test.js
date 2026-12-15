@@ -23,6 +23,7 @@ const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
 const { register } = require('./helpers/factory');
 const { createSession } = require('../src/middleware/auth');
+const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
 
 let app;
 
@@ -47,8 +48,8 @@ async function registerUnverified(email) {
   const res = await app.inject({
     method: 'POST',
     url: '/auth/register',
-    headers: { 'content-type': 'application/json' },
-    payload: { email, password: 'supersecret123' },
+    headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' },
+    payload: { email, password: 'supersecret123', kemPublicKey: TEST_KEM_PUBLIC_KEY },
   });
   assert.equal(res.statusCode, 201, `register failed: ${res.body}`);
   const body = res.json();

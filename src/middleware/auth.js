@@ -1,5 +1,7 @@
 'use strict';
 
+const { legacyAuthEnabled } = require('../lib/auth-policy');
+
 const fs  = require('fs');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -33,7 +35,7 @@ function loadKeys() {
   }
 }
 
-if (process.env.LEGACY_AUTH_ENABLED !== 'false') {
+if (legacyAuthEnabled()) {
   loadKeys();
 }
 
@@ -139,7 +141,7 @@ async function authPlugin(app) {
       return;
     }
 
-    if (process.env.LEGACY_AUTH_ENABLED !== 'false') {
+    if (legacyAuthEnabled()) {
       try {
         const payload = verifyToken(rawId);
         // Stateless JWTs are revocable via accounts.jwt_revoked_at (set by /auth/revoke-legacy)

@@ -243,7 +243,7 @@ test('registration stores empty encrypted names for personal org and workspace',
     const res = await app.inject({
       method: 'POST',
       url: '/auth/register',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' },
       payload: {
         email: 'reg-e2e@example.com',
         password: 'correct horse battery staple',

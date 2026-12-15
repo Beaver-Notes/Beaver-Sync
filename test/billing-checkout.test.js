@@ -20,6 +20,10 @@ process.env.STRIPE_PRICE_PRO_MONTHLY = 'price_pro_monthly';
 process.env.STRIPE_PRICE_PRO_YEARLY = 'price_pro_yearly';
 process.env.STRIPE_PRICE_TEAM_MONTHLY = 'price_team_monthly';
 process.env.STRIPE_PRICE_TEAM_YEARLY = 'price_team_yearly';
+// dotenv does not override an already-set variable, so pin the flag here: a
+// developer's .env with BILLING_CHECKOUT_DISABLED=1 would otherwise turn every
+// "enabled" case below into a 503 without anything being wrong.
+process.env.BILLING_CHECKOUT_DISABLED = '';
 
 const { close } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
@@ -240,4 +244,23 @@ test('POST /billing/checkout-session omits Stripe Tax config when STRIPE_AUTOMAT
   assert.equal(lastCheckoutArgs.billing_address_collection, undefined);
   assert.equal(lastCheckoutArgs.customer_update, undefined);
   assert.equal(lastCheckoutArgs.tax_id_collection, undefined);
+});
+
+// The release flag must win over a fully configured Stripe: this is what ships
+// while payments are off, and it has to answer 503 instead of reaching Stripe.
+test('POST /billing/checkout-session refuses with 503 while BILLING_CHECKOUT_DISABLED=1', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  lastCheckoutArgs = null;
+  process.env.BILLING_CHECKOUT_DISABLED = '1';
+  t.after(() => { process.env.BILLING_CHECKOUT_DISABLED = ''; });
+  const account = await register('free', { emailVerified: true });
+  const res = await app.inject({
+    method: 'POST', url: '/billing/checkout-session',
+    headers: { authorization: `Bearer ${signToken(account.id)}`, 'content-type': 'application/json' },
+    payload: { plan: 'starter', interval: 'monthly' },
+  });
+  assert.equal(res.statusCode, 503);
+  assert.equal(res.json().error, 'checkout_disabled');
+  assert.equal(lastCheckoutArgs, null);
 });

@@ -90,6 +90,34 @@ const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
 const models = require('../src/models');
 const mlkem = require('../src/lib/mlkem');
+const { createMlKem768 } = require('mlkem');
+const { unwrapForRecipient } = require('../src/lib/recipient-wrap');
+
+// Device-side ML-KEM keypair: the SSO JIT path stores no client keys, so the
+// tests publish one through the normal POST /auth/keypair route to prove the
+// provisioned workspace is key-ready.
+async function makeKemKeyPair() {
+  const kem = await createMlKem768();
+  const [publicKey, privateKey] = kem.generateKeyPair();
+  return {
+    publicKeyHex: Buffer.from(publicKey).toString('hex'),
+    privateKeyHex: Buffer.from(privateKey).toString('hex'),
+  };
+}
+
+// workspace_keys stores the client convention {kemCt, iv, ct} hex with the GCM
+// tag concatenated into ct; recipient-wrap wants base64 fields plus a tag.
+function decodeClientEnvelope(envelope) {
+  const ciphertextAndTag = Buffer.from(envelope.ct, 'hex');
+  const tag = ciphertextAndTag.subarray(ciphertextAndTag.length - 16);
+  const ciphertext = ciphertextAndTag.subarray(0, ciphertextAndTag.length - 16);
+  return {
+    kemCt: Buffer.from(envelope.kemCt, 'hex').toString('base64'),
+    iv: Buffer.from(envelope.iv, 'hex').toString('base64'),
+    ct: ciphertext.toString('base64'),
+    tag: tag.toString('base64'),
+  };
+}
 
 async function makeWs(ownerId, id) {
   const { query: q } = require('../src/db');
@@ -153,6 +181,117 @@ test('saml: happy JIT provisions and session set', async (t) => {
   const acct = await models.Account.findOne({ emailHmac: h }).lean();
   assert.ok(acct, 'JIT should create account');
 });
+
+test('saml: JIT provisioning completes the account-workspace lifecycle', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  await cleanTestDb();
+  const ownerId = `owner-saml-lc-${crypto.randomBytes(3).toString('hex')}`;
+  await query('INSERT INTO accounts (id, email_hmac, created_at, email_verified) VALUES ($1,$2,$3,$4)', [ownerId, `hmac-${ownerId}`, new Date().toISOString(), true]);
+  const wsId = `ws-saml-lc-${crypto.randomBytes(3).toString('hex')}`;
+  await makeWs(ownerId, wsId);
+  const slug = `saml-${crypto.randomBytes(3).toString('hex')}`;
+  await createSsoConfig({ workspaceId: wsId, slug, protocol: 'saml', allowedEmailDomains: 'example.com' });
+  const email = `jit-lifecycle-${crypto.randomBytes(4).toString('hex')}@example.com`;
+  samlValidateImpl = async () => ({ email, nameID: email });
+  const { createEmailHash } = require('../src/lib/crypto');
+
+  const r = await app.inject({ method: 'POST', url: `/auth/sso/${slug}/acs`, headers: { 'content-type': 'application/json' }, payload: { SAMLResponse: 'valid-saml-token' } });
+  assert.equal(r.statusCode, 302);
+  const code = new URL(r.headers.location).searchParams.get('code');
+  assert.ok(code, 'the completion page needs an exchange code');
+
+  const account = await models.Account.findOne({ emailHmac: createEmailHash(email) }).lean();
+  assert.ok(account, 'JIT should create the account');
+
+  const workspaces = await models.Workspace.find({ ownerId: account.id }).lean();
+  assert.equal(workspaces.length, 1, 'JIT must provision the personal workspace');
+  assert.equal(workspaces[0].orgId ?? null, null, 'the JIT workspace is personal');
+  const memberships = await models.WorkspaceMember.find({ accountId: account.id }).lean();
+  assert.equal(memberships.length, 1, 'JIT must create the owner membership');
+  assert.equal(memberships[0].workspaceId, workspaces[0].id);
+  assert.equal(memberships[0].role, 'owner');
+  const states = await query('SELECT workspace_id, status FROM sync_workspace_state WHERE workspace_id = $1', [workspaces[0].id]);
+  assert.equal(states.rows.length, 1, 'JIT must seed sync state');
+  assert.equal(states.rows[0].status, 'empty');
+  assert.ok(await models.Subscription.findOne({ accountId: account.id }).lean(), 'JIT keeps the free subscription');
+
+  // No device key exists at JIT time, so no envelope may exist either: the SSO
+  // flow accepts no client-chosen key or workspace id.
+  assert.equal(account.kemPublicKey ?? null, null, 'JIT must not invent a KEM key');
+  const envelopesBefore = await query('SELECT 1 FROM workspace_keys WHERE user_id = $1', [account.id]);
+  assert.equal(envelopesBefore.rows.length, 0);
+
+  // Key-enabling state: the signing-in device publishes its KEM key through the
+  // normal route and GET /workspaces mints the envelope for the JIT workspace.
+  const keyPair = await makeKemKeyPair();
+  const deviceId = `sso-jit-device-${crypto.randomBytes(3).toString('hex')}`;
+  const exchange = await app.inject({
+    method: 'POST',
+    url: '/auth/sso/exchange',
+    headers: { 'content-type': 'application/json', 'x-device-id': deviceId },
+    payload: { code },
+  });
+  assert.equal(exchange.statusCode, 200, exchange.body);
+  const token = exchange.json().token;
+
+  const keypairRes = await app.inject({
+    method: 'POST',
+    url: '/auth/keypair',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${token}`, 'x-device-id': deviceId },
+    payload: { kemPublicKey: keyPair.publicKeyHex, deviceId },
+  });
+  assert.equal(keypairRes.statusCode, 200, keypairRes.body);
+
+  const listRes = await app.inject({
+    method: 'GET',
+    url: '/workspaces',
+    headers: { authorization: `Bearer ${token}`, 'x-device-id': deviceId },
+  });
+  assert.equal(listRes.statusCode, 200, listRes.body);
+
+  const envelopes = await query('SELECT workspace_id, device_id, wrapped_key FROM workspace_keys WHERE user_id = $1 AND device_id = $2', [account.id, deviceId]);
+  assert.equal(envelopes.rows.length, 1, 'the SSO device must receive its workspace-key envelope');
+  assert.equal(envelopes.rows[0].workspace_id, workspaces[0].id);
+  const workspaceKey = await unwrapForRecipient(keyPair.privateKeyHex, decodeClientEnvelope(JSON.parse(envelopes.rows[0].wrapped_key)));
+  assert.match(workspaceKey, /^[0-9a-f]{64}$/i, 'the SSO device can recover the 32-byte workspace key');
+});
+
+test('oidc: JIT provisioning completes the account-workspace lifecycle', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  await cleanTestDb();
+  capturedCodeChallenge = null; capturedCodeVerifier = null;
+  oidcUserInfoEmail = 'oidc-lifecycle@example.com'; oidcUserInfoVerified = true; oidcCallbackShouldFail = false;
+  const ownerId = `owner-oidc-lc-${crypto.randomBytes(3).toString('hex')}`;
+  await query('INSERT INTO accounts (id, email_hmac, created_at, email_verified) VALUES ($1,$2,$3,$4)', [ownerId, `hmac-${ownerId}`, new Date().toISOString(), true]);
+  const wsId = `ws-oidc-lc-${crypto.randomBytes(3).toString('hex')}`;
+  await makeWs(ownerId, wsId);
+  const slug = `oidc-${crypto.randomBytes(3).toString('hex')}`;
+  await createSsoConfig({ workspaceId: wsId, slug, protocol: 'oidc', allowedEmailDomains: 'example.com' });
+  const login = await app.inject({ method: 'GET', url: `/auth/sso/${slug}/login` });
+  assert.equal(login.statusCode, 301);
+  const state = new URL(login.headers.location).searchParams.get('state');
+  assert.ok(state);
+  const cb = await app.inject({ method: 'GET', url: `/auth/sso/${slug}/oidc/callback?code=good-code&state=${state}` });
+  assert.equal(cb.statusCode, 302);
+  assert.match(cb.headers.location, /\/complete\?code=/);
+
+  const { createEmailHash } = require('../src/lib/crypto');
+  const account = await models.Account.findOne({ emailHmac: createEmailHash('oidc-lifecycle@example.com') }).lean();
+  assert.ok(account, 'JIT should create the account');
+
+  const workspaces = await models.Workspace.find({ ownerId: account.id }).lean();
+  assert.equal(workspaces.length, 1, 'JIT must provision the personal workspace');
+  const memberships = await models.WorkspaceMember.find({ accountId: account.id }).lean();
+  assert.equal(memberships.length, 1, 'JIT must create the owner membership');
+  assert.equal(memberships[0].role, 'owner');
+  const states = await query('SELECT workspace_id, status FROM sync_workspace_state WHERE workspace_id = $1', [workspaces[0].id]);
+  assert.equal(states.rows.length, 1, 'JIT must seed sync state');
+  assert.equal(states.rows[0].status, 'empty');
+  assert.ok(await models.Subscription.findOne({ accountId: account.id }).lean(), 'JIT keeps the free subscription');
+});
+
 
 test('saml: domain allowlist blocks', async (t) => {
   const app = await buildApp();

@@ -50,6 +50,12 @@ require.cache[swaPath] = {
   exports: swaMock,
 };
 
+const lifecycleSignupAccounts = [];
+const lifecycleHelperPath = require.resolve('../src/lib/account-workspace-lifecycle');
+const originalLifecycleHelper = require.cache[lifecycleHelperPath] || null;
+const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
+const TEST_DEVICE_ID = 'passkey-test-device';
+
 const { close } = require('../src/db');
 const { setupTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
@@ -97,6 +103,7 @@ function chain(value) {
 }
 
 function resetStubs() {
+  lifecycleSignupAccounts.length = 0;
   models.Account.findOne = async () => null;
   models.Account.create = async (data) => ({ id: '507f1f77bcf86cd799439011', ...data });
   models.Credential.findOne = async () => null;
@@ -127,12 +134,38 @@ test.after(() => {
   Object.assign(models.Session, originalMethods.Session);
   Object.assign(models.RefreshToken, originalMethods.RefreshToken);
   Object.assign(models.Subscription, originalMethods.Subscription);
+  if (originalLifecycleHelper) require.cache[lifecycleHelperPath] = originalLifecycleHelper;
+  else delete require.cache[lifecycleHelperPath];
   delete require.cache[swaPath];
   return close();
 });
 
 async function makeApp() {
   resetStubs();
+  require.cache[lifecycleHelperPath] = {
+    id: lifecycleHelperPath,
+    filename: lifecycleHelperPath,
+    loaded: true,
+    exports: {
+      createSignupAccount: async (input) => {
+        lifecycleSignupAccounts.push(input);
+        return {
+          account: {
+            id: '507f1f77bcf86cd799439011',
+            emailHmac: input.emailHash,
+            kdfSalt: input.kdfSalt,
+            kemPublicKey: input.kemPublicKey,
+          },
+          organization: null,
+          workspace: {
+            id: `workspace-${lifecycleSignupAccounts.length}`,
+            nameEncrypted: 'Personal',
+            role: 'owner',
+          },
+        };
+      },
+    },
+  };
   delete require.cache[require.resolve('../src/routes/passkey')];
   return buildApp();
 }
@@ -267,34 +300,36 @@ test('passkey registration complete creates the account only after verification'
 
   models.WebAuthnChallenge.findOneAndDelete = async () => ({ challenge: 'test-challenge-1' });
   models.Account.findOne = async () => null;
-  let accountCreated = null;
-  models.Account.create = async (data) => { accountCreated = data; return { id: '507f1f77bcf86cd799439011', ...data }; };
-
-  // Verification fails: nothing may be bound.
+  // Verification fails: no signup transaction or account binding may occur.
   const realVerify = swaImpl.verifyRegistrationResponse;
   swaImpl.verifyRegistrationResponse = async () => { throw new Error('bad attestation'); };
   const failed = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: JSON.stringify({ email: TEST_EMAIL, kemPublicKey: TEST_KEM_PUBLIC_KEY, registrationResponse: {} }),
   });
   assert.equal(failed.statusCode, 400);
-  assert.equal(accountCreated, null, 'a failed ceremony must not bind the email hash');
+  assert.equal(lifecycleSignupAccounts.length, 0, 'a failed ceremony must not bind the email hash');
 
   // Verification succeeds: account is created with a sealed email.
   swaImpl.verifyRegistrationResponse = realVerify;
   const ok = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: JSON.stringify({ email: TEST_EMAIL, kemPublicKey: TEST_KEM_PUBLIC_KEY, registrationResponse: {} }),
   });
   assert.equal(ok.statusCode, 201);
-  assert.ok(accountCreated);
-  assert.ok(accountCreated.kdfSalt);
-  assert.ok(accountCreated.emailSealed, 'email must be sealed so password reset stays possible');
-  assert.equal(ok.json().user.kdfSalt, accountCreated.kdfSalt);
+  const signup = lifecycleSignupAccounts[0];
+  assert.ok(signup);
+  assert.ok(signup.kdfSalt);
+  assert.ok(signup.emailSealed, 'email must be sealed so password reset stays possible');
+  assert.equal(signup.credential.credentialId, 'cred-1');
+  assert.equal(signup.kemPublicKey, TEST_KEM_PUBLIC_KEY);
+  assert.equal(signup.deviceId, TEST_DEVICE_ID);
+  assert.equal(ok.json().user.kdfSalt, signup.kdfSalt);
+  assert.ok(ok.json().workspace?.id, 'passkey signup returns its initialized workspace');
 });
 
 test('passkey login begin returns options for existing credentials', async (t) => {
@@ -590,8 +625,8 @@ test('login decoy for an unknown email does not consume a signup challenge for t
   const signupComplete = await app.inject({
     method: 'POST',
     url: '/auth/passkey/register/complete',
-    headers: { 'content-type': 'application/json' },
-    payload: JSON.stringify({ email: TEST_EMAIL, registrationResponse: {} }),
+    headers: { 'content-type': 'application/json', 'x-device-id': TEST_DEVICE_ID },
+    payload: JSON.stringify({ email: TEST_EMAIL, kemPublicKey: TEST_KEM_PUBLIC_KEY, registrationResponse: {} }),
   });
   assert.equal(signupComplete.statusCode, 201, `signup must complete despite the earlier login decoy: ${signupComplete.body}`);
   assert.equal(challengeRows.length, 1, 'the login decoy row was never consumed');

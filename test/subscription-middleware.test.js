@@ -6,6 +6,8 @@ const path = require('node:path');
 
 const repoRoot = path.resolve(__dirname, '..');
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.JWT_PRIVATE_KEY_PATH = path.join(repoRoot, 'keys/private.pem');
 process.env.JWT_PUBLIC_KEY_PATH = path.join(repoRoot, 'keys/public.pem');
 process.env.COOKIE_SECRET = 'test-cookie-secret-at-least-32-chars-long-e2e';
@@ -51,6 +53,23 @@ async function makeAccountWithPlan(plan, orgPlan, seats) {
   }
   return account;
 }
+
+test('requireActiveSync rejects grace_period with a renew prompt', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const account = await makeAccountWithPlan('pro');
+  await models.Subscription.updateOne(
+    { accountId: account.id },
+    { $set: { status: 'grace_period' } }
+  );
+
+  const req = { userId: account.id };
+  const reply = { status: () => ({ send: (body) => { reply._sent = body; } }) };
+
+  await app.requireActiveSync(req, reply);
+  assert.equal(reply._sent?.error, 'sync_inactive');
+  assert.equal(reply._sent?.upgradeUrl, 'https://beaver.app/sync');
+});
 
 test('requirePaidWrite rejects free plan with 402', async (t) => {
   const app = await buildApp();
@@ -156,3 +175,63 @@ test('requireActiveSync resolves the org from a workspaceId in the body', async 
   await app.requireActiveSync(req, reply);
   assert.equal(req.orgSubscription?.plan, 'team');
 });
+
+test('checkStorageQuota accepts a personal plan with workspaceId and no org subscription', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const account = await makeAccountWithPlan('starter');
+  await models.Subscription.updateOne(
+    { accountId: account.id },
+    { $set: { storageQuotaBytes: 10 * 1024 ** 3 } }
+  );
+  const ws = await models.Workspace.create({ nameEncrypted: 'e', ownerId: account.id, createdAt: new Date() });
+  await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: account.id, role: 'owner', createdAt: new Date() });
+
+  const sub = await models.Subscription.findOne({ accountId: account.id }).lean();
+  const req = {
+    userId: account.id,
+    subscription: sub,
+    orgSubscription: null,
+    body: { workspaceId: ws.id, sizeBytes: 128 },
+    headers: {},
+  };
+  const reply = { status: () => ({ send: (body) => { reply._sent = body; } }) };
+
+  await app.checkStorageQuota(req, reply);
+
+  assert.equal(reply._sent, undefined);
+  assert.equal(req.workspaceId, ws.id);
+});
+
+test('checkStorageQuota meters a header-only workspaceId against the workspace ledger (S-36)', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const account = await makeAccountWithPlan('starter');
+  const ws = await models.Workspace.create({ nameEncrypted: 'e', ownerId: account.id, createdAt: new Date() });
+  await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: account.id, role: 'owner', createdAt: new Date() });
+
+  // One byte under the starter quota: the binary `PUT /assets/:key` this
+  // middleware guards carries no JSON body, so the workspace id arrives only in
+  // the header and the account-level bucket is empty. Reading the body alone
+  // answered "allowed" and the upload pushed the workspace over its quota.
+  const quota = 10 * 1024 ** 3;
+  await models.Workspace.updateOne({ _id: ws.id }, { $set: { storageUsedBytes: quota - 1 } });
+
+  const sub = await models.Subscription.findOne({ accountId: account.id }).lean();
+  const req = {
+    userId: account.id,
+    subscription: sub,
+    orgSubscription: null,
+    headers: { 'x-workspace-id': ws.id, 'content-length': '2' },
+  };
+  const reply = { status: () => ({ send: (body) => { reply._sent = body; } }) };
+
+  // Fastify calls a preHandler as `(request, reply, done)`: the third argument
+  // is the hook's callback, and reading it as a byte count made
+  // `used + function` a string, so the comparison never tripped.
+  await app.checkStorageQuota(req, reply, () => {});
+
+  assert.equal(reply._sent?.error, 'storage_quota_exceeded');
+  assert.equal(reply._sent.storageQuotaBytes, quota);
+});
+

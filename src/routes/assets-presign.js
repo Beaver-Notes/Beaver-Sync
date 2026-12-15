@@ -4,7 +4,7 @@ const r2 = require('../services/r2');
 const { storageConfig } = require('../services/r2');
 const { Subscription, Workspace } = require('../models');
 const { mapWithConcurrency } = require('../lib/concurrency');
-const { isValidAssetKey, ASSET_UPLOAD_CONCURRENCY, MAX_ASSET_SIZE_BYTES, assetStoreKey, resolveAssetLocation } = require('./assets-shared');
+const { isValidAssetKey, ASSET_UPLOAD_CONCURRENCY, MAX_ASSET_SIZE_BYTES, assetStoreKey, resolveAssetLocation, decodeAssetKey } = require('./assets-shared');
 const { reserveForPresign, confirmReservations } = require('../db/asset-reservations');
 const { requireWorkspaceWriter } = require('../middleware/org');
 
@@ -34,6 +34,19 @@ async function registerAssetPresignRoutes(app, protect) {
     if (workspaceId) {
       const membership = await requireWorkspaceWriter(req, reply, workspaceId);
       if (!membership) return;
+    }
+
+    // A workspace writer must not presign a key whose embedded workspace is a
+    // different tenant: the shared object location is derived from the key, so
+    // that would let them overwrite another workspace's assets.
+    if (workspaceId) {
+      const foreign = keys.find((k) => {
+        const decoded = k && isValidAssetKey(k) ? decodeAssetKey(k) : null;
+        return decoded?.hashed && decoded.workspaceId && decoded.workspaceId !== workspaceId;
+      });
+      if (foreign) {
+        return reply.status(403).send({ error: 'workspace_mismatch', message: 'Asset key belongs to another workspace.' });
+      }
     }
 
     // Build size map capped at MAX_ASSET_SIZE_BYTES. Missing sizes default to 0 (legacy clients).

@@ -16,6 +16,7 @@ const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
 const { hotp } = require('../src/lib/totp');
+const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
 
 let app;
 
@@ -28,7 +29,7 @@ test.before(async () => {
 test.after(async () => { await app.close(); await close(); });
 
 async function register(email) {
-  const res = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json' }, payload: { email, password: 'supersecret123' } });
+  const res = await app.inject({ method: 'POST', url: '/auth/register', headers: { 'content-type': 'application/json', 'x-device-id': 'test-device' }, payload: { email, password: 'supersecret123', kemPublicKey: TEST_KEM_PUBLIC_KEY } });
   assert.equal(res.statusCode, 201, res.body);
   const body = res.json();
   return { id: body.user.id, token: body.token, email };

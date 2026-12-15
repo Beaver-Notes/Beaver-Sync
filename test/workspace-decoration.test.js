@@ -108,7 +108,7 @@ test('POST /workspaces accepts valid color from swatches', async (t) => {
   assert.equal(res.json().color, '#6366f1');
 });
 
-test('POST /workspaces rejects invalid color (not in swatches)', async (t) => {
+test('POST /workspaces accepts any six-digit hex color, not just swatches', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
 
@@ -120,10 +120,29 @@ test('POST /workspaces rejects invalid color (not in swatches)', async (t) => {
     method: 'POST',
     url: '/workspaces',
     headers: { ...authHeader(owner), 'content-type': 'application/json' },
-    payload: createPayload(orgId, [{ userId: owner.id, wrappedKey: 'wrapped-owner' }], { color: '#ff0000' }),
+    payload: createPayload(orgId, [{ userId: owner.id, wrappedKey: 'wrapped-owner' }], { color: '#Ff0000' }),
   });
-  assert.equal(res.statusCode, 400);
-  assert.equal(res.json().error, 'validation_error');
+  assert.equal(res.statusCode, 201);
+  assert.equal(res.json().color, '#ff0000');
+});
+
+test('POST /workspaces accepts three- and eight-digit hex colors', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const owner = await register('pro');
+  for (const [idx, color] of ['#abc', '#12345678'].entries()) {
+    const orgId = `org-color-hex-${idx}-${crypto.randomBytes(4).toString('hex')}`;
+    await seedOrg(orgId, owner.id, 'team');
+    const res = await app.inject({
+      method: 'POST',
+      url: '/workspaces',
+      headers: { ...authHeader(owner), 'content-type': 'application/json' },
+      payload: createPayload(orgId, [{ userId: owner.id, wrappedKey: 'wrapped-owner' }], { color }),
+    });
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.json().color, color);
+  }
 });
 
 test('POST /workspaces uses default emoji and color when omitted', async (t) => {
@@ -199,6 +218,32 @@ test('PATCH /workspaces/:id updates color only', async (t) => {
   assert.equal(patchRes.statusCode, 200);
   assert.equal(patchRes.json().color, '#ef4444');
   assert.equal(patchRes.json().emoji, '📁'); // unchanged
+});
+
+test('PATCH /workspaces/:id accepts a custom hex color', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const owner = await register('pro');
+  const orgId = `org-patch-custom-${crypto.randomBytes(4).toString('hex')}`;
+  await seedOrg(orgId, owner.id, 'team');
+
+  const createRes = await app.inject({
+    method: 'POST',
+    url: '/workspaces',
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: createPayload(orgId, [{ userId: owner.id, wrappedKey: 'wrapped-owner' }]),
+  });
+  const workspaceId = createRes.json().id;
+
+  const patchRes = await app.inject({
+    method: 'PATCH',
+    url: `/workspaces/${workspaceId}`,
+    headers: { ...authHeader(owner), 'content-type': 'application/json' },
+    payload: { color: '#12ab9f' },
+  });
+  assert.equal(patchRes.statusCode, 200);
+  assert.equal(patchRes.json().color, '#12ab9f');
 });
 
 test('PATCH /workspaces/:id updates both emoji and color', async (t) => {

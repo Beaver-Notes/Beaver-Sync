@@ -49,12 +49,13 @@ async function noteAudienceIds(noteId) {
   return rows.map((r) => r.account_id);
 }
 
-// The workspace vocabulary (owner, admin, editor, viewer, guest) read by the
-// client too, mapped onto the two roles a note understands: 'editor' writes,
+// The workspace vocabulary (owner, admin, editor, viewer) read by the client
+// too, mapped onto the two roles a note understands: 'editor' writes,
 // 'viewer' reads. Mirror of utils/permissions.canEdit plus the client's
-// workspace fallback, so a guest is read-only on both sides.
+// workspace fallback. The guest role is gone: schema.postgres.sql:317
+// constrains workspace_members.role to these four values.
 function noteRole(workspaceRole) {
-  return workspaceRole === 'viewer' || workspaceRole === 'guest' ? 'viewer' : 'editor';
+  return workspaceRole === 'viewer' ? 'viewer' : 'editor';
 }
 
 // A note collaborator, direct or by virtue of the note's workspace: a team note

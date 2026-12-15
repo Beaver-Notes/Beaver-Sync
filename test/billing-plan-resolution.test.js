@@ -10,6 +10,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.STRIPE_PRICE_STARTER_MONTHLY = 'price_starter_monthly';
 process.env.STRIPE_PRICE_STARTER_YEARLY = 'price_starter_yearly';
 process.env.STRIPE_PRICE_PRO_MONTHLY = 'price_pro_monthly';

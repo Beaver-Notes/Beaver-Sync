@@ -56,10 +56,41 @@ async function adoptAccountVaultKeyParams(accountId) {
 // Publish this account's own local key params. Never rewrites an existing
 // account vault to a different blob (returns null so the route can 409);
 // republishing the identical blob is idempotent.
+function isSameVaultRewrap(existingBlob, nextBlob) {
+  let prev;
+  let next;
+  try {
+    prev = JSON.parse(existingBlob);
+    next = JSON.parse(nextBlob);
+  } catch {
+    return false;
+  }
+  if (!prev || !next || typeof prev !== 'object' || typeof next !== 'object') return false;
+  const identity = ['version', 'kdf', 'saltHex', 'argon2MemoryKib', 'argon2Iterations', 'argon2Parallelism'];
+  if (identity.some((field) => prev[field] !== next[field])) return false;
+  const prevWrapped = prev.wrappedItemsKey;
+  const nextWrapped = next.wrappedItemsKey;
+  if (!prevWrapped || !nextWrapped) return false;
+  return ['nonce', 'cipher'].every(
+    (field) => typeof prevWrapped[field] === 'string' && prevWrapped[field]
+      && typeof nextWrapped[field] === 'string' && nextWrapped[field]
+  );
+}
+
 async function publishAccountVaultKeyParams(accountId, ownerId, keyParamsBlob) {
   const existing = await getAccountVaultKeyParams(accountId);
   if (existing) {
-    return existing.key_params_blob === keyParamsBlob ? existing : null;
+    if (existing.key_params_blob === keyParamsBlob) return existing;
+    // A passphrase change rewraps the same DEK with a new KEK: vault identity
+    // stays put, only the wrapper changes. Other devices must see the new
+    // wrapper or they keep trying the old passphrase (C-05/C-23).
+    if (!isSameVaultRewrap(existing.key_params_blob, keyParamsBlob)) return null;
+    const now = new Date().toISOString();
+    await query(
+      'UPDATE account_vault_key_params SET key_params_blob = $1, updated_at = $2 WHERE account_id = $3',
+      [keyParamsBlob, now, accountId]
+    );
+    return getAccountVaultKeyParams(accountId);
   }
 
   const now = new Date().toISOString();

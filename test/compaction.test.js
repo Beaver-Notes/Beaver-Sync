@@ -165,6 +165,37 @@ test('lock is released after compaction completes', async (t) => {
   assert.equal(deleted, true);
 });
 
+test('compaction deletes commit metadata before objects (S-08)', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  const origDelMany = r2.delMany;
+  const origDeleteMany = models.CommitMeta.deleteMany;
+  let metaDeleted = false;
+  let orderOk = false;
+  models.CommitMeta.deleteMany = async () => { metaDeleted = true; return { deletedCount: 1 }; };
+  r2.delMany = async () => { orderOk = metaDeleted; return { deleted: 1 }; };
+  models.CommitMeta.find = () => chain([{ sizeBytes: 0, workspaceId: null }]);
+  models.CompactionLock.findOneAndUpdate = async () => ({
+    id: '507f1f77bcf86cd799439011', lockedAt: new Date(), expiresAt: new Date(Date.now() + 300_000),
+  });
+
+  try {
+    const auth = await authHeaderFor();
+    const response = await app.inject({
+      method: 'POST',
+      url: '/snapshot',
+      headers: { 'content-type': 'application/json', authorization: auth, 'x-compacted-commits': '1700000000000-device_a-1' },
+      payload: JSON.stringify({ snapshot: 'data' }),
+    });
+    assert.equal(response.statusCode, 201, response.body);
+    assert.equal(orderOk, true, 'objects must not be deleted before commit metadata');
+  } finally {
+    r2.delMany = origDelMany;
+    models.CommitMeta.deleteMany = origDeleteMany;
+  }
+});
+
 test('compaction debits the ledger the compacted commits were credited to', async (t) => {
   const app = await makeApp();
   t.after(async () => { await app.close(); });

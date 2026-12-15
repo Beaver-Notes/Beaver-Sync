@@ -298,3 +298,54 @@ test('free invited collaborator can sync a paid owner\u2019s workspace both ways
   assert.equal(pull.statusCode, 200);
   assert.equal(pull.json().notes.n.updates.length, 1);
 });
+
+// Deliberate asymmetry: `/yjs/pull-batch` is `authenticate`-only (its plan gate
+// is role-aware), while `/yjs/push-batch` additionally runs requireActiveSync.
+// A collaborator whose own subscription lapsed can therefore still READ what was
+// shared with them, but cannot write. Do not "fix" this by gating pulls: losing
+// access to a workspace someone else pays for is a data-availability
+// regression, not a paywall. /sync/state is the endpoint that *is*
+// member-scoped — see the client's bootstrap gate, which skips on its 403.
+test('an expired subscription may still pull a shared workspace; its push is refused', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const owner = await register('pro');
+  const collaborator = await register('free');
+  await seedOrg('org-lapsed-collab', owner.id, 'pro');
+  const ws = await models.Workspace.create({ nameEncrypted: 'e', ownerId: owner.id, orgId: 'org-lapsed-collab', createdAt: new Date() });
+  await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: owner.id, role: 'owner', createdAt: new Date() });
+  await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: collaborator.id, role: 'editor', createdAt: new Date() });
+
+  // A note id of its own: note bindings are first-write-wins across the whole
+  // server, so reusing a plain 'n' would be dropped by an earlier test's binding.
+  const noteId = 'expired-collab-note';
+  const ownerPush = await app.inject({
+    method: 'POST', url: '/yjs/push-batch',
+    headers: { authorization: `Bearer ${signToken(owner.id)}`, 'content-type': 'application/json', 'x-device-id': 'device-a' },
+    payload: { workspaceId: ws.id, notes: [{ noteId, updates: [{ key: `${noteId}~~device-a~~1~~1.yjs.json`, data: 'eA==', deviceId: 'device-a', sequence: 1, ts: 1 }] }] },
+  });
+  assert.equal(ownerPush.statusCode, 201, ownerPush.body);
+  assert.equal(ownerPush.json().accepted, 1, ownerPush.body);
+
+  // The collaborator's own subscription lapses (cancelled / not renewed).
+  await models.Subscription.updateOne({ accountId: collaborator.id }, { $set: { status: 'expired' } });
+  const headers = {
+    authorization: `Bearer ${signToken(collaborator.id)}`,
+    'content-type': 'application/json',
+    'x-device-id': 'device-b',
+  };
+
+  const pull = await app.inject({
+    method: 'POST', url: '/yjs/pull-batch', headers,
+    payload: { workspaceId: ws.id, notes: [{ noteId, checkpoint: null, limit: 10 }] },
+  });
+  assert.equal(pull.statusCode, 200, pull.body);
+  assert.equal(pull.json().notes[noteId].updates.length, 1, 'read access survives a lapsed subscription');
+
+  const push = await app.inject({
+    method: 'POST', url: '/yjs/push-batch', headers,
+    payload: { workspaceId: ws.id, notes: [{ noteId, updates: [{ key: `${noteId}~~device-b~~2~~1.yjs.json`, data: 'eA==', deviceId: 'device-b', sequence: 1, ts: 2 }] }] },
+  });
+  assert.equal(push.statusCode, 402, push.body);
+  assert.equal(push.json().error, 'sync_inactive');
+});

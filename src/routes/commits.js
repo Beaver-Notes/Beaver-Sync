@@ -8,7 +8,7 @@ const { createNoteHash } = require('../lib/crypto');
 const { audit } = require('../lib/audit');
 const { historyCutoffTs } = require('../lib/plan-lifecycle');
 const { resolveEffectivePlan } = require('../lib/plan-resolution');
-const { listHistory, userIsMemberOfNoteWorkspace } = require('../repositories/commits');
+const { listHistory, userIsMemberOfNoteWorkspace, trustedCommitAuthors } = require('../repositories/commits');
 const { DEVICE_ID_PATTERN, isPlaceholderDeviceLabel } = require('../lib/patterns');
 
 const COMMIT_BODY_LIMIT_BYTES = parseInt(process.env.COMMIT_BODY_LIMIT_BYTES ?? '1048576', 10);
@@ -298,9 +298,13 @@ async function commitRoutes(app) {
       return reply.status(500).send({ error: 'server_error', message: 'Note HMAC not configured on this server.' });
     }
 
-    const limit = Math.min(parseInt(req.query.limit ?? '50', 10), 200);
+    const requestedLimit = parseInt(req.query.limit ?? '50', 10);
+    const limit = Number.isFinite(requestedLimit)
+      ? Math.max(1, Math.min(requestedLimit, 200))
+      : 50;
     const beforeTs = parseInt(req.query.before, 10);
     const before = Number.isFinite(beforeTs) ? new Date(beforeTs) : null;
+    const beforeId = typeof req.query.beforeId === 'string' ? req.query.beforeId : null;
 
     const { plan } = await resolveEffectivePlan(req);
     const cutoffTs = historyCutoffTs(plan);
@@ -309,12 +313,26 @@ async function commitRoutes(app) {
     // commits; everyone else (personal notes, non-members) sees only their own.
     const allAccounts = await userIsMemberOfNoteWorkspace(req.userId, noteId);
 
-    const commits = await listHistory({ userId: req.userId, noteIdHash, before, cutoffTs, limit, allAccounts });
+    const rows = await listHistory({
+      userId: req.userId,
+      noteIdHash,
+      before,
+      beforeId,
+      cutoffTs,
+      limit: limit + 1,
+      allAccounts,
+    });
+    const hasMore = rows.length > limit;
+    const commits = hasMore ? rows.slice(0, limit) : rows;
 
     // Surface the plan window explicitly: an empty result may mean "no history"
     // or "older than your plan allows". `limited` lets the client explain it
     // instead of rendering a false empty state.
-    return reply.send({ commits, noteId, historyLimited: cutoffTs > 0 });
+    // Recovery proof may only use server-trusted authors: commits by the note
+    // owner/inviter that predate this recipient's grant. Client `ts` is
+    // forgeable, so trust is derived from server-set created_at, not clocks.
+    const trustedAuthors = await trustedCommitAuthors(noteId, req.userId);
+    return reply.send({ commits, trustedAuthors, noteId, hasMore, historyLimited: cutoffTs > 0 });
   });
 
   app.get('/:id', {

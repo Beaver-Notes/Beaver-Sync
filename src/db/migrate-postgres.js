@@ -217,6 +217,17 @@ async function migrateYjsDocumentsToJournal() {
 
       const { workspaceId, noteId } = parsed
 
+      // An orphan whose workspace was deleted has nowhere to land in the
+      // journal (FK on workspace_id). Skipping leaves it for the GC sweep.
+      const { rows: wsRows } = await lockClient.query(
+        'SELECT 1 FROM workspaces WHERE id = $1', [workspaceId]
+      )
+      if (wsRows.length === 0) {
+        console.warn(`[migration] Skipping doc with missing workspace: ${row.doc_name}`)
+        skipped++
+        continue
+      }
+
       // Check if journal already has data for this document (idempotency)
       const { rows: journalRows } = await lockClient.query(`
         SELECT COUNT(*)::int AS count FROM yjs_doc_updates

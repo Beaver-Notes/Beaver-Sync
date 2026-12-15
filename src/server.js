@@ -5,22 +5,24 @@ require('dotenv').config();
 const Fastify = require('fastify');
 const { getDb } = require('./db');
 const { hashSessionId } = require('./lib/crypto');
+const { legacyAuthEnabled } = require('./lib/auth-policy');
 
 // Crash-safety: a floating promise or thrown sync error must never vanish
-// without a trace. uncaughtException exits (state is undefined); unhandledRejection
-// logs loudly (Node's default already exits, this just makes it observable).
+// without a trace. Node's default for unhandledRejection is process.exit; adding
+// a listener removes that default, so exit explicitly after logging.
 process.on('uncaughtException', (err) => {
   console.error('[fatal] uncaughtException', { message: err?.message, stack: err?.stack });
   process.exit(1);
 });
 process.on('unhandledRejection', (reason) => {
   console.error('[fatal] unhandledRejection', { reason: reason instanceof Error ? { message: reason.message, stack: reason.stack } : reason });
+  process.exit(1);
 });
 
 function validateRequiredEnv() {
   const missing = [];
   const isProduction = process.env.NODE_ENV === 'production';
-  const legacyAuth = process.env.LEGACY_AUTH_ENABLED !== 'false';
+  const legacyAuth = legacyAuthEnabled();
 
   function requireVar(name, condition = true, minLength = 0) {
     const value = process.env[name];
@@ -162,6 +164,34 @@ async function buildApp() {
     (_req, body, done) => done(null, body)
   );
 
+  // Postgres refuses a NUL byte in a text parameter (`invalid byte sequence
+  // for encoding "UTF8": 0x00`) and `pg` raises it as a driver error, so a
+  // request that carried one in an id answered 500 instead of 400 — measured on
+  // `/yjs/push-batch` and `/sync/snapshot-promote` with a workspaceId, and on
+  // `/commits/history` with a noteId. Those middlewares query before their
+  // route's validation runs, so the guard has to sit above both. A NUL is
+  // always client input and never a legitimate value in any field.
+  //
+  // Only strings are inspected: an `application/octet-stream` body is a Buffer
+  // and a NUL byte in it is ordinary binary data (an uploaded asset), which
+  // never becomes a text parameter.
+  const containsNul = (value, depth = 0) => {
+    if (depth > 8) return false;
+    if (typeof value === 'string') return value.includes('\u0000');
+    if (Array.isArray(value)) return value.some((item) => containsNul(item, depth + 1));
+    if (value && typeof value === 'object' && !Buffer.isBuffer(value)) {
+      return Object.values(value).some((item) => containsNul(item, depth + 1));
+    }
+    return false;
+  };
+  app.addHook('preValidation', async (req, reply) => {
+    if (!containsNul(req.body) && !containsNul(req.params) && !containsNul(req.query)) return;
+    return reply.status(400).send({
+      error: 'invalid_parameter',
+      message: 'A request parameter contains a NUL byte.',
+    });
+  });
+
   await app.register(require('@fastify/helmet'), {
     contentSecurityPolicy: {
       defaultSrc: ["'none'"],
@@ -256,6 +286,19 @@ async function buildApp() {
   await app.register(require('./routes/comments'),    { prefix: '/comments' });
   await app.register(require('./routes/activity'),    { prefix: '/activity' });
   await app.register(require('./routes/sso-admin'));
+  await app.register(require('./routes/webhook-subscriptions').webhookSubscriptionRoutes, { prefix: '/webhooks/subscriptions' });
+
+  // SV-3: the retry sweep. `enqueue` already makes the first attempt inline,
+  // so this only picks up what failed or was deferred; `unref` keeps it from
+  // holding the process open in a test.
+  if (process.env.WEBHOOK_DELIVERY_INTERVAL_MS !== '0') {
+    const { deliverDue } = require('./lib/webhook-delivery');
+    const interval = setInterval(() => {
+      deliverDue().catch((err) => app.log.error({ err }, 'webhook delivery sweep failed'));
+    }, parseInt(process.env.WEBHOOK_DELIVERY_INTERVAL_MS ?? '15000', 10));
+    interval.unref?.();
+    app.addHook('onClose', async () => clearInterval(interval));
+  }
 
   app.get('/health', {
     config: {

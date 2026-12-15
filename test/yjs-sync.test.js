@@ -48,6 +48,18 @@ test.after(async () => {
   await close();
 });
 
+test('note-access cache keys distinguish comma-bearing ids from separate ids', () => {
+  const { getNoteAccessCacheKey } = require('../src/routes/yjs-sync');
+  const one = getNoteAccessCacheKey('u', 'w', ['a,b'], false);
+  const two = getNoteAccessCacheKey('u', 'w', ['a', 'b'], false);
+  assert.notEqual(one, two);
+  assert.equal(
+    getNoteAccessCacheKey('u', 'w', ['b', 'a'], false),
+    getNoteAccessCacheKey('u', 'w', ['a', 'b'], false),
+    'order must not affect the key'
+  );
+});
+
 test('push accepts updates, then reports an identical retry as duplicate', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
@@ -519,4 +531,327 @@ test('GET /yjs/note-ids is refused for a non-member and returns nothing', async 
   assert.equal(res.statusCode, 403);
   assert.equal(res.json().error, 'not_workspace_member');
   assert.equal(res.json().noteIds, undefined);
+});
+
+// Chunked-document slots (Beaver-Notes item 7): `<noteId>_c<N>` and
+// `<noteId>_manifest` are access-shadows of their base note. Invitations,
+// workspace binding and write roles resolve against the base id, and a slot
+// can never bind a workspace its base does not live in.
+
+function slotUpdate(noteId, ts, sequence = 1) {
+  return { key: `${noteId}~~device-a~~${ts}~~${sequence}.yjs.json`, data: 'eA==', deviceId: 'device-a', sequence, ts };
+}
+
+test('chunk slots inherit the base note invitation for push and pull', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const models = require('../src/models');
+  await seedAccount('slot-invitee');
+  await models.NoteInvitation.create({
+    noteId: 'slot-note', userId: 'slot-invitee', invitedBy: 'account-1', role: 'editor', createdAt: new Date(),
+  });
+
+  const owner = await createSession('account-1', { headers: {} });
+  const bind = await request(app, owner, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: 'slot-note', updates: [slotUpdate('slot-note', 10)] }],
+  });
+  assert.equal(bind.statusCode, 201);
+
+  // Invited editor (not a workspace member) pushes the base note and its
+  // chunk + manifest slots in one batch. The base update carries a fresh
+  // device sequence: (device, clock) uniqueness would otherwise report it as
+  // a duplicate of the owner's row.
+  const editor = await createSession('slot-invitee', { headers: {} });
+  const push = await request(app, editor, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [
+      { noteId: 'slot-note', updates: [slotUpdate('slot-note', 11, 2)] },
+      { noteId: 'slot-note_c0', updates: [slotUpdate('slot-note_c0', 12)] },
+      { noteId: 'slot-note_manifest', updates: [slotUpdate('slot-note_manifest', 13)] },
+    ],
+  });
+  assert.equal(push.statusCode, 201);
+  assert.deepEqual(push.json(), {
+    accepted: 3,
+    duplicate: 0,
+    sizeBytes: 3,
+    checkpoint: { ts: 13, sequence: 1, deviceId: 'device-a' },
+    checkpoints: {
+      'slot-note': { ts: 11, sequence: 2, deviceId: 'device-a' },
+      'slot-note_c0': { ts: 12, sequence: 1, deviceId: 'device-a' },
+      'slot-note_manifest': { ts: 13, sequence: 1, deviceId: 'device-a' },
+    },
+  });
+
+  const pull = await request(app, editor, '/yjs/pull-batch', {
+    workspaceId: 'workspace-1',
+    notes: [
+      { noteId: 'slot-note_c0', checkpoint: null, limit: 10 },
+      { noteId: 'slot-note_manifest', checkpoint: null, limit: 10 },
+    ],
+  });
+  assert.equal(pull.statusCode, 200);
+  assert.equal(pull.json().notes['slot-note_c0'].updates.length, 1);
+  assert.equal(pull.json().notes['slot-note_manifest'].updates.length, 1);
+});
+
+test('prefixed c_ chunk slots inherit the base note invitation', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const models = require('../src/models');
+  await seedAccount('prefixed-invitee');
+  await models.NoteInvitation.create({
+    noteId: 'prefixed-note', userId: 'prefixed-invitee', invitedBy: 'account-1', role: 'editor', createdAt: new Date(),
+  });
+  const owner = await createSession('account-1', { headers: {} });
+  const bind = await request(app, owner, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: 'prefixed-note', updates: [slotUpdate('prefixed-note', 40)] }],
+  });
+  assert.equal(bind.statusCode, 201);
+
+  const editor = await createSession('prefixed-invitee', { headers: {} });
+  const push = await request(app, editor, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [
+      { noteId: 'c_prefixed-note_c0', updates: [slotUpdate('c_prefixed-note_c0', 41)] },
+      { noteId: 'c_prefixed-note_manifest', updates: [slotUpdate('c_prefixed-note_manifest', 42)] },
+    ],
+  });
+  assert.equal(push.statusCode, 201);
+  assert.equal(push.json().accepted, 2);
+
+  const pull = await request(app, editor, '/yjs/pull-batch', {
+    workspaceId: 'workspace-1',
+    notes: [
+      { noteId: 'c_prefixed-note_c0', checkpoint: null, limit: 10 },
+      { noteId: 'c_prefixed-note_manifest', checkpoint: null, limit: 10 },
+    ],
+  });
+  assert.equal(pull.statusCode, 200);
+  assert.equal(pull.json().notes['c_prefixed-note_c0'].updates.length, 1);
+  assert.equal(pull.json().notes['c_prefixed-note_manifest'].updates.length, 1);
+});
+
+test('chunk slots are refused for a user not invited to the base note', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  await seedAccount('slot-outsider');
+  const outsider = await createSession('slot-outsider', { headers: {} });
+
+  const res = await request(app, outsider, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: 'slot-note_c0', updates: [slotUpdate('slot-note_c0', 20)] }],
+  });
+
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.json().error, 'not_workspace_member');
+});
+
+test('a chunk slot for a note bound to another workspace is dropped, not stored', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  // Minimal second workspace for account-1 (the factory would insert a
+  // duplicate `account-1-sub` subscription row).
+  await query('INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)', ['workspace-2', 'name', 'account-1', now]);
+  await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', ['workspace-2', 'account-1', 'owner', now]);
+  const owner = await createSession('account-1', { headers: {} });
+
+  // slot-note already lives in workspace-1 (bound by the earlier test).
+  const res = await request(app, owner, '/yjs/push-batch', {
+    workspaceId: 'workspace-2',
+    notes: [{ noteId: 'slot-note_c0', updates: [slotUpdate('slot-note_c0', 30)] }],
+  });
+
+  assert.equal(res.statusCode, 201);
+  assert.equal(res.json().accepted, 0);
+  // The client is told which note was refused and where it really lives, so it
+  // can record the binding and stop re-sealing/re-pushing it every tick.
+  assert.deepEqual(res.json().dropped, [
+    { noteId: 'slot-note_c0', reason: 'workspace_bound_elsewhere', workspaceId: 'workspace-1' },
+  ]);
+  const { rows } = await query("SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE note_id = 'slot-note_c0' AND workspace_id = 'workspace-2'");
+  assert.equal(rows[0].count, 0);
+});
+
+
+
+test('a snapshot-only note cannot be rebound by a push from another workspace', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const foreignWorkspaceId = 'snapshot-binding-workspace';
+  const noteId = 'snapshot-only-bound-note';
+  const inconsistentNoteId = 'multi-workspace-bound-note';
+  await query('INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)', [foreignWorkspaceId, 'name', 'account-1', now]);
+  await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', [foreignWorkspaceId, 'account-1', 'owner', now]);
+  await query(`INSERT INTO sync_document_state
+    (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+    VALUES ($1, $2, 1, 'snapshot-key', 10, 1, $3)`, ['workspace-1', noteId, now]);
+  // Treat inconsistent legacy state as ambiguous: do not accept a write into
+  // either workspace when both persistence tables claim the same note.
+  await query(`INSERT INTO sync_document_state
+    (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+    VALUES ($1, $2, 1, 'snapshot-key', 10, 1, $3)`, ['workspace-1', inconsistentNoteId, now]);
+  await query(`INSERT INTO sync_document_state
+    (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+    VALUES ($1, $2, 1, 'snapshot-key', 10, 1, $3)`, [foreignWorkspaceId, inconsistentNoteId, now]);
+
+  const owner = await createSession('account-1', { headers: {} });
+  const response = await request(app, owner, '/yjs/push-batch', {
+    workspaceId: foreignWorkspaceId,
+    notes: [{ noteId, updates: [slotUpdate(noteId, 20)] }],
+  });
+
+  assert.equal(response.statusCode, 201);
+  assert.equal(response.json().accepted, 0);
+  assert.equal((await query('SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2', [foreignWorkspaceId, noteId])).rows[0].count, 0);
+  assert.equal((await query('SELECT COUNT(*)::int AS count FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2', ['workspace-1', noteId])).rows[0].count, 1);
+
+  const ambiguous = await request(app, owner, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: inconsistentNoteId, updates: [slotUpdate(inconsistentNoteId, 21)] }],
+  });
+  assert.equal(ambiguous.statusCode, 201);
+  assert.equal(ambiguous.json().accepted, 0, 'conflicting ownership must not be resolved by arbitrary row order');
+  assert.equal((await query('SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE note_id = $1', [inconsistentNoteId])).rows[0].count, 0);
+});
+
+
+
+test('concurrent first pushes cannot bind the same note to different workspaces', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const foreignWorkspaceId = 'binding-race-workspace';
+  const noteId = 'binding-race-note';
+  await query(
+    'INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)',
+    [foreignWorkspaceId, 'name', 'account-1', now]
+  );
+  await query(
+    'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)',
+    [foreignWorkspaceId, 'account-1', 'owner', now]
+  );
+  await query(`CREATE OR REPLACE FUNCTION delay_binding_race_insert() RETURNS trigger AS $$
+    BEGIN
+      IF NEW.note_id = 'binding-race-note' THEN
+        PERFORM pg_sleep(0.3);
+      END IF;
+      RETURN NEW;
+    END; $$ LANGUAGE plpgsql`);
+  await query(`CREATE TRIGGER delay_binding_race_insert
+    BEFORE INSERT ON yjs_doc_updates
+    FOR EACH ROW EXECUTE FUNCTION delay_binding_race_insert()`);
+
+  try {
+    const session = await createSession('account-1', { headers: {} });
+    const push = (workspaceId, ts) => request(app, session, '/yjs/push-batch', {
+      workspaceId,
+      notes: [{ noteId, updates: [slotUpdate(noteId, ts)] }],
+    });
+    const responses = await Promise.all([
+      push('workspace-1', 100),
+      push(foreignWorkspaceId, 101),
+    ]);
+    assert.deepEqual(responses.map((response) => response.statusCode), [201, 201]);
+    assert.equal(responses.reduce((sum, response) => sum + response.json().accepted, 0), 1);
+  } finally {
+    await query('DROP TRIGGER IF EXISTS delay_binding_race_insert ON yjs_doc_updates');
+    await query('DROP FUNCTION IF EXISTS delay_binding_race_insert()');
+  }
+
+  const bindings = await query(
+    'SELECT DISTINCT workspace_id FROM yjs_doc_updates WHERE note_id = $1',
+    [noteId]
+  );
+  assert.equal(bindings.rows.length, 1, 'only one workspace may win the first-write binding');
+
+});
+
+// A cursor older than the advisory window must still be served: withholding the
+// page made a device that slept past it receive nothing at all until it cleared
+// its own state. The flag tells the client to replace the cursor, not to panic.
+test('an expired pull cursor is advisory: the page is still served and flagged stale', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const session = await createSession('account-1', { headers: {} });
+  const noteId = 'stale-cursor-note';
+  // Cursor age is measured against the checkpoint's own `ts`, which is epoch ms
+  // like the journal rows, so the row has to carry a current timestamp too.
+  const pushedAt = Date.now() - 1000;
+
+  const push = await request(app, session, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId, updates: [slotUpdate(noteId, pushedAt)] }],
+  });
+  assert.equal(push.statusCode, 201, push.body);
+
+  // A recent cursor that does not cover the row: normal page, no stale flag.
+  const fresh = await request(app, session, '/yjs/pull-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId, checkpoint: { 'device-a': { ts: pushedAt - 1000, sequence: 0 } }, limit: 10 }],
+  });
+  assert.equal(fresh.statusCode, 200, fresh.body);
+  assert.equal(fresh.json().notes[noteId].updates.length, 1);
+  assert.notEqual(fresh.json().notes[noteId].stale, true);
+
+  // A cursor older than the advisory window (30 days): still served, flagged.
+  const ancient = Date.now() - 31 * 24 * 60 * 60 * 1000;
+  const expired = await request(app, session, '/yjs/pull-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId, checkpoint: { 'device-a': { ts: ancient, sequence: 0 } }, limit: 10 }],
+  });
+  assert.equal(expired.statusCode, 200, expired.body);
+  const page = expired.json().notes[noteId];
+  assert.equal(page.stale, true, 'an expired cursor must be reported');
+  assert.equal(page.updates.length, 1, 'an expired cursor must still receive the journal');
+});
+
+// Note ids are nanoids, whose alphabet includes `_`, so an id ending in `_c5` /
+// `_manifest` may be a real note. Binding is literal-first: an id that already
+// has rows is a note, and only an id without rows is a chunk slot of its base
+// (`persistence/note-binding.js`). Without that, a real note `x_c5` inherited
+// note `x`'s workspace and invitations — the wrong note's access.
+test('a note whose id ends in a chunk-slot suffix binds literally once it has rows', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  await query('INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)', ['workspace-4', 'name', 'account-1', now]);
+  await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', ['workspace-4', 'account-1', 'owner', now]);
+  const owner = await createSession('account-1', { headers: {} });
+  const push = (noteId, workspaceId, ts) => request(app, owner, '/yjs/push-batch', {
+    workspaceId,
+    notes: [{ noteId, updates: [slotUpdate(noteId, ts)] }],
+  });
+
+  // A real note id that looks like a slot, first push into this workspace.
+  const literal = 'nanonote_c5';
+  const first = await push(literal, 'workspace-1', 60);
+  assert.equal(first.statusCode, 201, first.body);
+  assert.equal(first.json().accepted, 1);
+  assert.equal(
+    (await query('SELECT COUNT(*)::int AS count FROM yjs_doc_updates WHERE note_id = $1 AND workspace_id = $2', [literal, 'workspace-1'])).rows[0].count,
+    1,
+    'rows are stored under the literal id'
+  );
+
+  // Now that it has rows it is its own note: a push into another workspace is
+  // refused for *that* binding, and the refusal names where it really lives.
+  const elsewhere = await push(literal, 'workspace-4', 61);
+  assert.equal(elsewhere.statusCode, 201, elsewhere.body);
+  assert.equal(elsewhere.json().accepted, 0);
+  assert.deepEqual(elsewhere.json().dropped, [
+    { noteId: literal, reason: 'workspace_bound_elsewhere', workspaceId: 'workspace-1' },
+  ]);
+
+  // A *different* id with no rows of its own is still read as a slot of its
+  // base, which is what keeps a big note's chunk slots in the base's workspace.
+  // Documented residual: a note whose id ends in `_c5`/`_manifest` cannot be
+  // created while such rows exist under the same prefix (see the audit report).
+  const slot = 'nanonote_manifest';
+  const asSlot = await push(slot, 'workspace-4', 62);
+  assert.equal(asSlot.statusCode, 201, asSlot.body);
+  assert.equal(asSlot.json().accepted, 0);
+  assert.deepEqual(asSlot.json().dropped, [
+    { noteId: slot, reason: 'workspace_bound_elsewhere', workspaceId: 'workspace-1' },
+  ]);
 });

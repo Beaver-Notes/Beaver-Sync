@@ -546,3 +546,37 @@ CREATE TABLE IF NOT EXISTS asset_reservations (
 CREATE INDEX IF NOT EXISTS idx_asset_reservations_account ON asset_reservations(account_id, status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_asset_reservations_expires ON asset_reservations(expires_at) WHERE status = 'pending';
 
+
+-- Outbound webhooks (SV-3): a subscription declares the events it wants and a
+-- per-subscription signing secret; deliveries are rows so a retry survives a
+-- restart, and `next_attempt_at` is the whole scheduler state.
+CREATE TABLE IF NOT EXISTS webhook_subscriptions (
+  id                TEXT PRIMARY KEY,
+  account_id        TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  url               TEXT NOT NULL,
+  secret            TEXT NOT NULL,
+  events            TEXT[] NOT NULL,
+  active            BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_account
+  ON webhook_subscriptions(account_id, active);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  id                TEXT PRIMARY KEY,
+  subscription_id   TEXT NOT NULL REFERENCES webhook_subscriptions(id) ON DELETE CASCADE,
+  event             TEXT NOT NULL,
+  payload           TEXT NOT NULL,
+  status            TEXT NOT NULL DEFAULT 'pending'
+                      CHECK (status IN ('pending', 'delivered', 'failed')),
+  attempts          INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_status       INTEGER,
+  last_error        TEXT,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  delivered_at      TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
+  ON webhook_deliveries(next_attempt_at) WHERE status = 'pending';

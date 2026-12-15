@@ -103,3 +103,69 @@ test('POST /keypair replaces only the same deviceId entry (append-only per devic
   assert.equal(user.deviceKeys[0].publicKey, k1b);
   assert.equal(user.deviceKeys[0].deviceId, 'dev-a');
 });
+
+
+// C-19: re-keying the only key-holding device must not strand the workspace.
+// auth.js drops the device's envelopes on a keypair change (F29: a stale
+// envelope is unwrappable by the new key, so the device reads nothing), but with
+// zero envelopes left the GET /workspaces repair path used to mint a brand-new
+// workspace key for that device — a key no other member can ever obtain, and
+// because provisioning is add-only that stray row also blocked the real key from
+// ever reaching this device again. The account still holds the key locally and
+// re-provisions it for its own new device, so the server must leave the
+// workspace keyless-but-recoverable instead of minting a competitor.
+test('re-key of the sole key holder leaves the workspace re-provisionable and never mints a competing key', async (t) => {
+  const app = await buildApp();
+  t.after(async () => {
+    await app.close();
+  });
+
+  const { query } = require('../src/db');
+  const { seedWorkspace } = require('./helpers/factory');
+
+  const acct = await makeAccount('solekey');
+  const h = await authHeaders(acct);
+  const k1 = randomKem();
+  await app.inject({ method: 'POST', url: '/auth/keypair', headers: h, payload: { kemPublicKey: k1, deviceId: 'dev-a' } });
+
+  const wsId = `ws-${crypto.randomUUID()}`;
+  await seedWorkspace(wsId, acct);
+  // A second member with no envelope: this account is the only key holder.
+  const peer = await makeAccount('solekey-peer');
+  await query(
+    'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,$3,$4)',
+    [wsId, peer, 'editor', new Date().toISOString()]
+  );
+  await query(
+    'INSERT INTO workspace_keys (workspace_id, user_id, device_id, wrapped_key, created_at) VALUES ($1,$2,$3,$4,$5)',
+    [wsId, acct, 'dev-a', 'env-old', new Date().toISOString()]
+  );
+
+  // Rotate the keypair: the server drops this device's stale envelope rows.
+  const k2 = randomKem();
+  const rotated = await app.inject({ method: 'POST', url: '/auth/keypair', headers: h, payload: { kemPublicKey: k2, deviceId: 'dev-a' } });
+  assert.equal(rotated.statusCode, 200, rotated.body);
+  let envs = await query('SELECT * FROM workspace_keys WHERE workspace_id = $1', [wsId]);
+  assert.equal(envs.rows.length, 0, 'the stale envelope row must be dropped on rotation');
+
+  // The repair pass must NOT mint a competing workspace key for the re-keyed device.
+  const list = await app.inject({ method: 'GET', url: '/workspaces', headers: h });
+  assert.equal(list.statusCode, 200, list.body);
+  envs = await query('SELECT * FROM workspace_keys WHERE workspace_id = $1', [wsId]);
+  assert.equal(envs.rows.length, 0, 'a shared workspace with no envelopes must not be minted a new key');
+
+  // The re-keyed device stays discoverable as missing an envelope, so the
+  // account (which still holds the key locally) can re-provision it.
+  const pub = await app.inject({ method: 'GET', url: `/workspaces/${wsId}/public-keys`, headers: h });
+  assert.equal(pub.statusCode, 200, pub.body);
+  const own = pub.json().collaborators.find((c) => c.userId === acct && c.deviceId === 'dev-a');
+  assert.equal(own.kemPublicKey, k2);
+  assert.equal(own.hasEnvelope, false);
+
+  const reprovision = await app.inject({
+    method: 'POST', url: `/workspaces/${wsId}/keys`, headers: h,
+    payload: { recipients: [{ userId: acct, deviceId: 'dev-a', wrappedKey: 'env-new' }] },
+  });
+  assert.equal(reprovision.statusCode, 201, reprovision.body);
+  assert.equal(reprovision.json().stored, 1);
+});

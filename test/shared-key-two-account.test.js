@@ -567,3 +567,145 @@ test('two accounts share a note key: envelope fan-out, v6 pull, history, assets'
     'the long key path-param route round-trips the envelope'
   );
 });
+
+// S-20 / P0: the live shared-note flow with the two distinct key-resolution
+// paths. The owner's device unlocks its account vault and unwraps the WORKSPACE
+// key; an invited editor (not a workspace member) unwraps the NOTE key. The
+// invitee's edit then round-trips through /yjs/push-batch -> /yjs/pull-batch.
+// This needs only Postgres (no object storage), so it runs when the asset test
+// above is skipped. Client-side Argon2/passphrase unwrap stays in the client
+// suite: the server only stores opaque vault params and envelopes.
+test('vault-unlocked owner resolves workspace key; invited editor edits with note key', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const ownerKp = await makeKeypair();
+  const inviteeKp = await makeKeypair();
+  const tag = crypto.randomBytes(6).toString('hex');
+  const ownerEmail = `vault-owner-${tag}@test.example`;
+  const inviteeEmail = `vault-invitee-${tag}@test.example`;
+  const owner = await register('team', { email: ownerEmail });
+  const invitee = await register('free', { email: inviteeEmail });
+  await query(
+    'UPDATE accounts SET kem_public_key = $1, device_keys = $2 WHERE id = $3',
+    [ownerKp.pk, JSON.stringify([{ deviceId: 'owner-laptop', publicKey: ownerKp.pk }]), owner.id]
+  );
+  await query(
+    'UPDATE accounts SET kem_public_key = $1, device_keys = $2 WHERE id = $3',
+    [inviteeKp.pk, JSON.stringify([{ deviceId: 'invitee-phone', publicKey: inviteeKp.pk }]), invitee.id]
+  );
+  // Push quota is charged to the WORKSPACE owner, not the free invited editor.
+  await query('UPDATE subscriptions SET storage_quota_bytes = 50000000000 WHERE account_id IN ($1, $2)', [owner.id, invitee.id]);
+
+  const ownerHeaders = { ...(await authHeaders(owner.id)), 'x-device-id': 'owner-laptop' };
+  const inviteeHeaders = { ...(await authHeaders(invitee.id)), 'x-device-id': 'invitee-phone' };
+
+  // --- vault unlock: the owner's account-scoped params reach its device ------
+  const vaultParams = JSON.stringify({
+    version: 1,
+    kdf: 'argon2id',
+    saltHex: 'ab'.repeat(16),
+    argon2MemoryKib: 19456,
+    argon2Iterations: 2,
+    argon2Parallelism: 1,
+    wrappedItemsKey: { nonce: 'cd'.repeat(12), cipher: 'ef'.repeat(32) },
+  });
+  const publish = await json(app, ownerHeaders, 'PUT', '/vault/account/key-params', { keyParams: vaultParams });
+  assert.equal(publish.statusCode, 200, publish.body);
+  const unlock = await json(app, ownerHeaders, 'GET', '/vault/account/key-params');
+  assert.equal(unlock.statusCode, 200, unlock.body);
+  assert.equal(unlock.json().keyParams, vaultParams, 'the owner device gets the exact vault params to unlock');
+  const inviteeVault = await json(app, inviteeHeaders, 'GET', '/vault/account/key-params');
+  assert.equal(inviteeVault.statusCode, 404, 'the invitee has no copy of the owner vault');
+
+  // --- owner path: workspace key envelope, unwrapped with owner's ML-KEM ----
+  const wsId = `ws-${crypto.randomUUID()}`;
+  const now = new Date().toISOString();
+  await query(
+    'INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)',
+    [wsId, 'enc-name', owner.id, now]
+  );
+  await query(
+    'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)',
+    [wsId, owner.id, 'owner', now]
+  );
+  const WORKSPACE_KEY = crypto.randomBytes(32).toString('hex');
+  const seedWs = await json(app, ownerHeaders, 'POST', `/workspaces/${wsId}/keys`, {
+    recipients: [{ userId: owner.id, deviceId: 'owner-laptop', wrappedKey: JSON.stringify(await wrapForRecipient(ownerKp.pk, WORKSPACE_KEY)) }],
+  });
+  assert.equal(seedWs.statusCode, 201, seedWs.body);
+  const ownerWorkspaces = await json(app, ownerHeaders, 'GET', '/workspaces');
+  const ownerWorkspace = ownerWorkspaces.json().workspaces.find((w) => w.id === wsId);
+  const ownerWsEnvelope = ownerWorkspace.wrappedKeys.find((e) => e.deviceId === 'owner-laptop');
+  assert.ok(ownerWsEnvelope, 'the owner device has its workspace-key envelope');
+  assert.equal(await unwrapForRecipient(ownerKp.sk, JSON.parse(ownerWsEnvelope.wrappedKey)), WORKSPACE_KEY);
+
+  // --- invitee path: note key only, no workspace membership ------------------
+  const noteId = `note-${crypto.randomUUID()}`;
+  await query(
+    `INSERT INTO sync_document_state (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+     VALUES ($1, $2, 0, '', 0, 0, $3) ON CONFLICT DO NOTHING`,
+    [wsId, noteId, now]
+  );
+  const bootstrap = await json(app, ownerHeaders, 'POST', `/collaboration/keys/${noteId}`);
+  assert.equal(bootstrap.statusCode, 200, bootstrap.body);
+  assert.equal(bootstrap.json().noteHasKey, false, 'a fresh note has no key yet');
+  const invite = await json(app, ownerHeaders, 'POST', `/collaboration/invite/${noteId}`, { email: inviteeEmail });
+  assert.equal(invite.statusCode, 201, invite.body);
+  assert.equal(invite.json().userId, invitee.id);
+
+  const NOTE_KEY = crypto.randomBytes(32).toString('hex');
+  for (const [userId, deviceId, kp] of [[owner.id, 'owner-laptop', ownerKp], [invitee.id, 'invitee-phone', inviteeKp]]) {
+    const wrapped = await json(app, ownerHeaders, 'POST', `/collaboration/keys/${noteId}/recipients`, {
+      recipients: [{ userId, deviceId, wrappedKey: JSON.stringify(await wrapForRecipient(kp.pk, NOTE_KEY)) }],
+    });
+    assert.equal(wrapped.statusCode, 200, wrapped.body);
+    assert.equal(wrapped.json().stored, 1, `${userId} gets exactly one envelope`);
+  }
+  const inviteeKeys = await json(app, inviteeHeaders, 'GET', `/collaboration/keys/${noteId}`);
+  const noteEnvelope = inviteeKeys.json().wrappedKeys.find((k) => k.deviceId === 'invitee-phone');
+  assert.ok(noteEnvelope, 'the invitee sees only its own device envelope');
+  assert.equal(await unwrapForRecipient(inviteeKp.sk, JSON.parse(noteEnvelope.wrappedKey)), NOTE_KEY);
+  const inviteeWorkspaces = await json(app, inviteeHeaders, 'GET', '/workspaces');
+  assert.equal(
+    inviteeWorkspaces.json().workspaces.find((w) => w.id === wsId),
+    undefined,
+    'the invitee resolves this note by note key, not by workspace key'
+  );
+  const ownerVaultAsInvitee = await json(app, inviteeHeaders, 'GET', `/vault/${wsId}/key-params`);
+  assert.equal(ownerVaultAsInvitee.statusCode, 403, 'an invitee cannot unlock the owner workspace vault');
+
+  // --- shared-note edit: invited device pushes, owner device pulls -----------
+  const ts = Date.now();
+  const plaintext = Buffer.from('vault-unlock-shared-note-edit');
+  const envelope = sealV6Envelope(NOTE_KEY, noteId, ts, 'invitee-phone', 1, plaintext);
+  const push = await json(app, inviteeHeaders, 'POST', '/yjs/push-batch', {
+    workspaceId: wsId,
+    notes: [{
+      noteId,
+      updates: [{
+        key: `${noteId}~~invitee-phone~~${ts}~~1.yjs.json`,
+        data: Buffer.from(envelope, 'utf8').toString('base64'),
+        deviceId: 'invitee-phone',
+        sequence: 1,
+        ts,
+      }],
+    }],
+  });
+  assert.equal(push.statusCode, 201, push.body);
+  assert.equal(push.json().accepted, 1, 'the invited editor can push into the owner workspace');
+  const pull = await json(app, ownerHeaders, 'POST', '/yjs/pull-batch', {
+    workspaceId: wsId,
+    notes: [{ noteId, checkpoint: {}, limit: 500 }],
+  });
+  assert.equal(pull.statusCode, 200, pull.body);
+  const updates = pull.json().notes[noteId].updates.filter((u) => u.key.includes('~~invitee-phone~~'));
+  assert.equal(updates.length, 1, 'the owner pulls the invited device update');
+  const pulled = Buffer.from(updates[0].data, 'base64').toString('utf8');
+  assert.deepEqual(openV6Envelope(NOTE_KEY, noteId, ts, pulled), plaintext);
+  assert.throws(
+    () => openV6Envelope(WORKSPACE_KEY, noteId, ts, pulled),
+    /Unsupported state|unable to authenticate|bad decrypt/i,
+    'the owner workspace key cannot open a note-key update'
+  );
+});

@@ -71,8 +71,13 @@ test('bootstraps, completes, pushes, replays, and pulls every update exactly onc
     `${ids.account}/snapshot.json`,
     `${ids.account}/yjs/${ids.note}~~${deviceId}~~${TS_BASE + 1}~~1.yjs.json`,
     `${ids.account}/yjs/${ids.note}~~${deviceId}~~${TS_BASE + 2}~~2.yjs.json`,
-    `yjs/${ids.workspace}/${ids.note}/1.yjs`,
   ]);
+  const isInitializationSnapshotKey = (key) => {
+    const prefix = `yjs/${ids.workspace}/${ids.note}/1-`;
+    const objectId = key.startsWith(prefix) ? key.slice(prefix.length) : '';
+    const uuid = objectId.endsWith('.yjs') ? objectId.slice(0, -4) : '';
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid);
+  };
   const storageRequests = [];
   const storage = http.createServer((req, res) => {
     const key = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname)
@@ -82,14 +87,14 @@ test('bootstraps, completes, pushes, replays, and pulls every update exactly onc
     req.on('end', () => {
       const body = Buffer.concat(chunks);
       storageRequests.push({ method: req.method, key, bodyLength: body.length });
-      if (req.method === 'HEAD' && (key === '' || expectedKeys.has(key))) {
+      if (req.method === 'HEAD' && (key === '' || expectedKeys.has(key) || isInitializationSnapshotKey(key))) {
         res.statusCode = 200;
-        if (key === `yjs/${ids.workspace}/${ids.note}/1.yjs`) {
+        if (isInitializationSnapshotKey(key)) {
           res.setHeader('content-length', '26');
         }
-      } else if (['GET', 'DELETE'].includes(req.method) && expectedKeys.has(key)) {
+      } else if (['GET', 'DELETE'].includes(req.method) && (expectedKeys.has(key) || isInitializationSnapshotKey(key))) {
         res.statusCode = 404;
-      } else if (req.method === 'PUT' && expectedKeys.has(key) && body.length > 0) {
+      } else if (req.method === 'PUT' && (expectedKeys.has(key) || isInitializationSnapshotKey(key)) && body.length > 0) {
         res.statusCode = 200;
       } else {
         res.statusCode = 400;
@@ -183,9 +188,9 @@ test('bootstraps, completes, pushes, replays, and pulls every update exactly onc
     { method: 'HEAD', key: `${ids.account}/snapshot.json`, bodyLength: 0 },
     { method: 'PUT', key: `${ids.account}/yjs/${firstStorageKey()}`, bodyLength: 15 },
     { method: 'HEAD', key: `${ids.account}/yjs/${firstStorageKey()}`, bodyLength: 0 },
-    { method: 'PUT', key: `yjs/${ids.workspace}/${ids.note}/1.yjs`, bodyLength: 26 },
-    { method: 'HEAD', key: `yjs/${ids.workspace}/${ids.note}/1.yjs`, bodyLength: 0 },
-    { method: 'HEAD', key: `yjs/${ids.workspace}/${ids.note}/1.yjs`, bodyLength: 0 },
+    { method: 'PUT', key: snapshot.json().key, bodyLength: 26 },
+    { method: 'HEAD', key: snapshot.json().key, bodyLength: 0 },
+    { method: 'HEAD', key: snapshot.json().key, bodyLength: 0 },
   ]);
 });
 

@@ -1,7 +1,6 @@
 'use strict';
 
 const crypto = require('crypto');
-const Y = require('yjs');
 const { query } = require('../db/postgres');
 const { historyCutoffTs } = require('../lib/plan-lifecycle');
 
@@ -65,125 +64,29 @@ async function resolveWorkspacePlan(workspaceId) {
   return { plan, cutoffTs: historyCutoffTs(plan), ownerId, orgId };
 }
 
-function snapshotKeyFor(workspaceId, noteId, generation) {
-  return `yjs/${workspaceId}/${noteId}/${generation}.yjs`;
-}
-
-async function compactNote(workspaceId, noteId, cutoffTs, ownerId, plan, now) {
+async function compactNote(workspaceId, noteId, cutoffTs) {
   const { rows } = await query(
-    `SELECT id, update_data, update_encrypted, device_id, clock, ts, created_at, octet_length(update_data) AS size
-     FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2 ORDER BY ts ASC, clock ASC, device_id ASC`,
+    'SELECT created_at FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2',
     [workspaceId, noteId]
   );
-  if (rows.length === 0) return { compacted: 0, reclaimed: 0 };
+  const agedCount = rows.filter((row) => new Date(row.created_at).getTime() < cutoffTs).length;
+  if (agedCount === 0) return { compacted: 0, reclaimed: 0 };
 
-  const aged = rows.filter((r) => new Date(r.created_at).getTime() < cutoffTs);
-  if (aged.length === 0) return { compacted: 0, reclaimed: 0 };
+  // Snapshot objects consumed by clients are authenticated envelopes encrypted
+  // with a workspace or note key. The server has no such key, so a raw Yjs
+  // snapshot would be undecipherable to bootstrap clients. Generation alone
+  // also cannot prove that an uploaded envelope covers particular journal rows.
+  // Keep the journal as the source of truth until the protocol carries verifiable
+  // per-device coverage and lets a key-holding client perform compaction.
+  return { compacted: 0, reclaimed: 0, skipped: agedCount };
+}
 
-  // The server never holds note keys, so it cannot merge sealed envelopes into a
-  // Yjs snapshot: Y.applyUpdate throws, and the old concat fallback published an
-  // unreadable blob and then deleted the source rows. Skip instead. Compaction for
-  // encrypted notes belongs to the client, which owns the keys and already uploads
-  // snapshots through routes/sync-state.js /initialize/snapshot. Mirrors the
-  // update_encrypted = 0 filter in persistence/yjs-queries.js:176.
-  const sealed = aged.filter((r) => r.update_encrypted);
-  if (sealed.length > 0) {
-    const { rows: stateRows } = await query('SELECT snapshot_generation FROM sync_document_state WHERE workspace_id=$1 AND note_id=$2', [workspaceId, noteId]);
-    if (!stateRows[0]?.snapshot_generation) return { compacted: 0, reclaimed: 0, skipped: aged.length };
-
-    // The client owns the note keys and uploads a merged snapshot after every local
-    // compaction (routes/sync-state.js), so a recorded snapshot_generation means the
-    // snapshot in R2 already covers these aged sealed envelopes. The server can drop
-    // them without merging: nothing new is written, they are pure journal redundancy.
-    const deletedBytes = sealed.reduce((s, r) => s + Number(r.size ?? r.update_data.length ?? 0), 0);
-    const sealedIds = sealed.map((r) => r.id);
-    for (let i = 0; i < sealedIds.length; i += 500) {
-      const chunk = sealedIds.slice(i, i + 500);
-      const placeholders = chunk.map((_, idx) => `$${idx + 3}`).join(',');
-      await query(`DELETE FROM yjs_doc_updates WHERE workspace_id=$1 AND note_id=$2 AND id IN (${placeholders})`, [workspaceId, noteId, ...chunk]);
-    }
-
-    // Quota netting: same expression as the merge path, but no snapshot bytes are
-    // written, so snapshotSize is 0 and the whole charge for the deleted rows falls.
-    const snapshotSize = 0;
-    const netChange = snapshotSize - deletedBytes;
-    if (netChange !== 0 && plan !== 'enterprise') {
-      const { rows: wsRows2 } = await query('SELECT org_id FROM workspaces WHERE id=$1', [workspaceId]);
-      const wsOrgId = wsRows2[0]?.org_id;
-      const isTeamWithOrg = wsOrgId && ['team', 'enterprise'].includes(plan);
-      if (isTeamWithOrg) {
-        await query('UPDATE workspaces SET storage_used_bytes = GREATEST(0, storage_used_bytes + $1) WHERE id=$2', [netChange, workspaceId]);
-      } else if (ownerId) {
-        await query('UPDATE subscriptions SET storage_used_bytes = GREATEST(0, storage_used_bytes + $1) WHERE account_id=$2', [netChange, ownerId]);
-      }
-    }
-
-    return { compacted: sealed.length, reclaimed: deletedBytes, snapshotSize, deletedBytes };
-  }
-
-  // Build snapshot from aged rows only
-  let snapshotData;
-  try {
-    const doc = new Y.Doc();
-    for (const r of aged) Y.applyUpdate(doc, r.update_data);
-    snapshotData = Y.encodeStateAsUpdate(doc);
-  } catch {
-    // A plaintext row we still cannot merge means the note would come back short.
-    return { compacted: 0, reclaimed: 0, skipped: aged.length };
-  }
-  const snapBuf = Buffer.isBuffer(snapshotData) ? snapshotData : Buffer.from(snapshotData);
-  const snapshotSize = snapBuf.length;
-  const deletedBytes = aged.reduce((s, r) => s + Number(r.size ?? r.update_data.length ?? 0), 0);
-
-  // r2 put with parameterized? use r2 service (zero-knowledge, just bytes)
-  const r2 = require('../services/r2');
-  const { rows: stateRows } = await query('SELECT snapshot_generation, snapshot_key FROM sync_document_state WHERE workspace_id=$1 AND note_id=$2', [workspaceId, noteId]);
-  const previousSnapshotKey = stateRows[0]?.snapshot_key ?? null;
-  const nextGen = (stateRows[0]?.snapshot_generation ?? 0) + 1;
-  const key = snapshotKeyFor(workspaceId, noteId, nextGen);
-  const maxTs = Math.max(...aged.map((r) => r.ts));
-  const maxClock = Math.max(...aged.map((r) => r.clock));
-
-  // Put snapshot (snapshot-lock style: advisory already held per workspace)
-  await r2.put(key, snapBuf, 'application/octet-stream');
-
-  // Retire the superseded generation only after the new object is durable;
-  // state now points at `key`, so the old snapshot is unreachable dead weight
-  // that otherwise accumulates one object per compaction forever.
-  if (previousSnapshotKey && previousSnapshotKey !== key) {
-    try { await r2.del(previousSnapshotKey); } catch { /* keep going: an orphaned old gen is a leak, not an outage */ }
-  }
-
-  // Upsert sync_document_state (+ checkpoint)
-  await query(
-    `INSERT INTO sync_document_state (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, snapshot_ts, updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-     ON CONFLICT (workspace_id, note_id) DO UPDATE SET snapshot_generation=excluded.snapshot_generation, snapshot_key=excluded.snapshot_key, checkpoint_ts=excluded.checkpoint_ts, checkpoint_sequence=excluded.checkpoint_sequence, snapshot_ts=excluded.snapshot_ts, updated_at=excluded.updated_at`,
-    [workspaceId, noteId, nextGen, key, maxTs, maxClock, maxTs, new Date(now).toISOString()]
-  );
-
-  // Delete aged rows (parameterized IN)
-  const agedIds = aged.map((r) => r.id);
-  for (let i = 0; i < agedIds.length; i += 500) {
-    const chunk = agedIds.slice(i, i + 500);
-    const placeholders = chunk.map((_, idx) => `$${idx + 3}`).join(',');
-    await query(`DELETE FROM yjs_doc_updates WHERE workspace_id=$1 AND note_id=$2 AND id IN (${placeholders})`, [workspaceId, noteId, ...chunk]);
-  }
-
-  // Quota netting (mirror routes/snapshot.js:46-199)
-  const netChange = snapshotSize - deletedBytes;
-  if (netChange !== 0 && plan !== 'enterprise') {
-    const { rows: wsRows2 } = await query('SELECT org_id FROM workspaces WHERE id=$1', [workspaceId]);
-    const wsOrgId = wsRows2[0]?.org_id;
-    const isTeamWithOrg = wsOrgId && ['team', 'enterprise'].includes(plan);
-    if (isTeamWithOrg) {
-      await query('UPDATE workspaces SET storage_used_bytes = GREATEST(0, storage_used_bytes + $1) WHERE id=$2', [netChange, workspaceId]);
-    } else if (ownerId) {
-      await query('UPDATE subscriptions SET storage_used_bytes = GREATEST(0, storage_used_bytes + $1) WHERE account_id=$2', [netChange, ownerId]);
-    }
-  }
-
-  return { compacted: aged.length, reclaimed: deletedBytes - snapshotSize, snapshotSize, deletedBytes, key };
+async function migrateLegacyDocuments() {
+  // Legacy yjs_documents rows are the only copy of a note's updates. Fold them
+  // into the journal under the migration lock before the sweep below deletes
+  // them; migrateYjsDocumentsToJournal is idempotent and no-ops when empty.
+  const { migrateYjsDocumentsToJournal } = require('../db/migrate-postgres');
+  await migrateYjsDocumentsToJournal();
 }
 
 async function sweepOrphanedRelayArtifacts() {
@@ -238,7 +141,7 @@ async function runGc(opts = {}) {
       const wsLocked = await tryAdvisoryLock(workspaceId);
       if (!wsLocked) continue;
       try {
-        const { plan, cutoffTs, ownerId } = await resolveWorkspacePlan(workspaceId);
+        const { plan, cutoffTs } = await resolveWorkspacePlan(workspaceId);
 
         // List note ids for workspace (union of journal + snapshot state)
         const { rows: noteRows } = await query(
@@ -251,7 +154,7 @@ async function runGc(opts = {}) {
 
         for (const noteId of noteIds) {
           notesProcessed++;
-          const res = await compactNote(workspaceId, noteId, cutoffTs, ownerId, plan, now);
+          const res = await compactNote(workspaceId, noteId, cutoffTs, plan, now);
           if (res.compacted > 0) {
             docsCompacted++;
             bytesReclaimed += res.reclaimed;
@@ -263,6 +166,7 @@ async function runGc(opts = {}) {
       }
     }
 
+    await migrateLegacyDocuments();
     const swept = await sweepOrphanedRelayArtifacts();
 
     const duration = Date.now() - start;

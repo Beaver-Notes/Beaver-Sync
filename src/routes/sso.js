@@ -12,6 +12,7 @@ const mlkem = require('../lib/mlkem');
 const { createEmailHash } = require('../lib/crypto');
 const { createSession, createRefreshToken } = require('../middleware/auth');
 const { isEnterpriseMode } = require('../lib/license');
+const { ensurePersonalWorkspace } = require('../lib/account-workspace-lifecycle');
 
 const APP_URL = process.env.APP_URL ?? 'http://localhost:3000';
 const SSO_STATE_TTL_MS = 10 * 60 * 1000;
@@ -117,7 +118,11 @@ function buildSamlInstance(config) {
     callbackUrl: `${APP_URL}/auth/sso/${config.slug}/acs`,
     entryPoint: config.idpSsoUrl,
     issuer: `${APP_URL}/auth/sso/${config.slug}/metadata`,
-    cert: config.idpCert,
+    // node-saml 5 renamed the IdP certificate option from `cert` to `idpCert`
+    // and rejects anything else at construction ("idpCert is required"), which
+    // made every real SAML login and ACS answer 500. test/sso-suite.test.js
+    // mocks the library, so only the real constructor catches this.
+    idpCert: config.idpCert,
     privateKey: config.spPrivateKey,
     wantAssertionsSigned: true,
     wantAuthnResponseSigned: true,
@@ -152,10 +157,20 @@ async function jitProvision(email, config, opts = {}) {
     });
     const { Subscription } = require('../models');
     await Subscription.create({ accountId: account.id, plan: 'free', status: 'active', storageQuotaBytes: 0, createdAt: new Date() });
+    // S-13: an SSO account must complete the same account-workspace lifecycle
+    // as password/passkey signup (workspace, owner membership, empty sync
+    // state), not just the account row — without it the user owns no workspace
+    // and cannot sync until manual repair. The per-device key envelope follows
+    // the normal post-login path (POST /auth/keypair, then GET /workspaces
+    // mints it), so no client-chosen key or workspace id is accepted here.
+    await ensurePersonalWorkspace(account.id);
     return account;
   }
   // Existing account: default-deny JIT linking unless domain explicitly allow-listed
   if (allowedHosts.length === 0) return null;
+  // Idempotent: repairs accounts provisioned before the lifecycle existed and
+  // leaves member-only accounts (no personal workspace) untouched.
+  await ensurePersonalWorkspace(account.id);
   return account;
 }
 

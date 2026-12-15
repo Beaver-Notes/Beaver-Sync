@@ -4,6 +4,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.SESSION_HMAC_KEY = 'test-session-hmac-key-at-least-32-characters-long';
 process.env.EMAIL_HMAC_KEY = 'test-email-hmac-key-at-least-32-characters-long';
 
@@ -175,10 +177,16 @@ test('loadUpdatesBatch returns an empty page for a note with no updates', async 
 
 test('loadUpdatesBatch reports a stale cursor without querying', async () => {
   const pages = await persistence.loadUpdatesBatch('ws-1', [
-    { noteId: 'note-batch', checkpoint: { 'device-a': { ts: Date.now() - 25 * 60 * 60 * 1000, sequence: 99 } }, limit: 10 },
+    { noteId: 'note-batch', checkpoint: { 'device-a': { ts: Date.now() - 31 * 24 * 60 * 60 * 1000, sequence: 99 } }, limit: 10 },
   ]);
 
-  assert.deepEqual(pages['note-batch'], { updates: [], nextCheckpoint: {}, hasMore: false, stale: true });
+  // Advisory cursor: the page is served from the start and the client is told
+  // to replace its cursor. Withholding it stranded sleeping devices.
+  const page = pages['note-batch'];
+  assert.equal(page.stale, true);
+  assert.equal(page.hasMore, false);
+  assert.equal(page.updates.length, 5);
+  assert.deepEqual(page.nextCheckpoint['device-a'], { ts: page.updates.at(-1).ts, sequence: page.updates.at(-1).clock });
 });
 
 test('loadUpdatesBatch rejects an out-of-range page size', async () => {

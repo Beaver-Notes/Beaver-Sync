@@ -166,9 +166,6 @@ async function snapshotRoutes(app) {
       await r2.put(key, await mlkem.wrapBlob(body), 'application/json');
 
       if (compactedCommitIds.length > 0) {
-        const compactedKeys = compactedCommitIds.map((id) => r2.commitKey(userId, id));
-        await r2.delMany(compactedKeys).catch(() => null);
-
         const deletedMeta = await CommitMeta.find(
           { accountId: userId, commitId: { $in: compactedCommitIds } },
           { sizeBytes: 1, workspaceId: 1 }
@@ -213,7 +210,13 @@ async function snapshotRoutes(app) {
           }
         }
 
+        // Delete metadata BEFORE the objects. If an object delete fails, an
+        // orphaned object is a storage leak; the reverse order leaves metadata
+        // pointing at a missing object and GET /commits/:id 404s (S-08).
         await CommitMeta.deleteMany({ accountId: userId, commitId: { $in: compactedCommitIds } });
+
+        const compactedKeys = compactedCommitIds.map((id) => r2.commitKey(userId, id));
+        await r2.delMany(compactedKeys).catch(() => null);
       }
 
       return reply.status(201).send({

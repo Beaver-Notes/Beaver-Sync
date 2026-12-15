@@ -2,6 +2,7 @@
 
 const r2 = require('../services/r2');
 const { verifyAssetSignature } = require('../lib/asset-sign');
+const { WorkspaceMember } = require('../models');
 const { resolveQuotaAndUsed } = require('../db/asset-reservations');
 const {
   MAX_ASSET_SIZE_BYTES,
@@ -113,6 +114,17 @@ async function registerAssetProxyRoutes(app) {
     const decodedUpload = decodeAssetKey(key);
     const sharedWorkspace =
       decodedUpload?.hashed && decodedUpload.workspaceId ? decodedUpload.workspaceId : null;
+    if (sharedWorkspace) {
+      // The HMAC token proves which account signed the URL; it says nothing
+      // about the workspace embedded in the key. Check membership here or a
+      // writer in workspace A can overwrite workspace B's shared object.
+      const membership = await WorkspaceMember.findOne({
+        workspaceId: sharedWorkspace, accountId: userId, role: { $in: ['owner', 'editor'] },
+      }).lean();
+      if (!membership) {
+        return reply.status(403).send({ error: 'workspace_write_forbidden', message: 'Not a writer in the asset workspace.' });
+      }
+    }
     const r2Key = sharedWorkspace
       ? r2.sharedAssetKey(sharedWorkspace, key)
       : r2.assetKey(userId, key);

@@ -27,6 +27,7 @@ const users = {
   owner: 'sync-owner',
   member: 'sync-member',
   outsider: 'sync-outsider',
+  invitee: 'sync-invitee',
 };
 
 async function seedDatabase() {
@@ -43,6 +44,9 @@ async function seedDatabase() {
 async function resetWorkspaceState() {
   const now = new Date().toISOString();
   await query('DELETE FROM sync_document_state WHERE workspace_id = $1', ['sync-workspace']);
+  // Journal rows are state too: a test that seeds one would otherwise leak a
+  // document into the next test's `/sync/state` reading.
+  await query('DELETE FROM yjs_doc_updates WHERE workspace_id = $1', ['sync-workspace']);
   await query(`
     UPDATE sync_workspace_state
     SET status = 'empty', generation = 0, initialization_token = NULL,
@@ -120,6 +124,149 @@ test('a non-member cannot read sync state', async (t) => {
 
   const response = await request(app, 'GET', '/sync/state?workspaceId=sync-workspace', users.outsider);
   assert.equal(response.statusCode, 403);
+});
+
+test('an invited non-member can presign only an invited note snapshot, not workspace state', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const now = new Date().toISOString();
+  const snapshotKey = 'yjs/sync-workspace/invited-snapshot-note/3.yjs';
+  const originalPresignGet = r2.presignGet;
+  const signedKeys = [];
+  r2.presignGet = async (key) => {
+    signedKeys.push(key);
+    return `https://storage.invalid/${key}`;
+  };
+  t.after(() => { r2.presignGet = originalPresignGet; });
+
+  await models.NoteInvitation.create({
+    noteId: 'invited-snapshot-note',
+    userId: users.invitee,
+    invitedBy: users.owner,
+    role: 'viewer',
+    workspaceId: 'sync-workspace',
+    createdAt: now,
+  });
+  await query(`
+    INSERT INTO sync_document_state
+      (workspace_id, note_id, snapshot_generation, snapshot_key, snapshot_ts, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+  `, ['sync-workspace', 'invited-snapshot-note', 3, snapshotKey, 1234, now]);
+
+  const state = await request(app, 'GET', '/sync/state?workspaceId=sync-workspace', users.invitee);
+  assert.equal(state.statusCode, 403);
+  assert.equal(state.json().documents, undefined);
+
+  const allowed = await request(app, 'POST', '/sync/snapshot-download-urls', users.invitee, {
+    workspaceId: 'sync-workspace',
+    noteIds: ['invited-snapshot-note'],
+  });
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  assert.deepEqual(allowed.json(), {
+    urls: {
+      'invited-snapshot-note': {
+        url: `https://storage.invalid/${snapshotKey}`,
+        snapshotTs: 1234,
+      },
+    },
+  });
+  assert.deepEqual(signedKeys, [snapshotKey]);
+
+  const member = await request(app, 'POST', '/sync/snapshot-download-urls', users.member, {
+    workspaceId: 'sync-workspace',
+    noteIds: ['invited-snapshot-note'],
+  });
+  assert.equal(member.statusCode, 200, member.body);
+  assert.equal(member.json().generation, 3);
+
+  const unrelated = await request(app, 'POST', '/sync/snapshot-download-urls', users.invitee, {
+    workspaceId: 'sync-workspace',
+    noteIds: ['invited-snapshot-note', 'not-invited-note'],
+  });
+  assert.equal(unrelated.statusCode, 403);
+  assert.equal(unrelated.json().urls, undefined);
+
+  await models.NoteInvitation.create({
+    noteId: 'meta',
+    userId: users.invitee,
+    invitedBy: users.owner,
+    role: 'viewer',
+    workspaceId: 'sync-workspace',
+    createdAt: now,
+  });
+  await query(`
+    INSERT INTO sync_document_state
+      (workspace_id, note_id, snapshot_generation, snapshot_key, snapshot_ts, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+  `, ['sync-workspace', 'meta', 1, 'yjs/sync-workspace/meta/1.yjs', 1, now]);
+  const meta = await request(app, 'POST', '/sync/snapshot-download-urls', users.invitee, {
+    workspaceId: 'sync-workspace',
+    noteIds: ['meta'],
+  });
+  assert.equal(meta.statusCode, 403);
+  assert.equal(meta.json().urls, undefined);
+  assert.equal(signedKeys.every((key) => !key.includes('/meta/')), true);
+});
+
+test('an invited note snapshot URL is refused when its binding belongs to another workspace', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const now = new Date().toISOString();
+  const otherWorkspaceId = 'sync-snapshot-foreign';
+  await query(
+    'INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)',
+    [otherWorkspaceId, 'encrypted-name', users.owner, now]
+  );
+  await models.NoteInvitation.create({
+    noteId: 'foreign-snapshot-note',
+    userId: users.invitee,
+    invitedBy: users.owner,
+    role: 'viewer',
+    workspaceId: otherWorkspaceId,
+    createdAt: now,
+  });
+  await query(`
+    INSERT INTO sync_document_state
+      (workspace_id, note_id, snapshot_generation, snapshot_key, snapshot_ts, updated_at)
+    VALUES ($1, $2, $3, $4, $5, $6)
+  `, [otherWorkspaceId, 'foreign-snapshot-note', 1, 'yjs/sync-snapshot-foreign/foreign-snapshot-note/1.yjs', 5678, now]);
+
+  const response = await request(app, 'POST', '/sync/snapshot-download-urls', users.invitee, {
+    workspaceId: 'sync-workspace',
+    noteIds: ['foreign-snapshot-note'],
+  });
+  assert.equal(response.statusCode, 403);
+  assert.equal(response.json().error, 'note_workspace_mismatch');
+  assert.equal(response.json().urls, undefined);
+});
+
+// A workspace created before every creation path provisioned
+// `sync_workspace_state` (or one whose row was lost to a partial restore) has
+// journal rows but no state row. Answering 404 there made the client skip both
+// the pull and the seed, so the workspace never reached a second device.
+test('a workspace with journal rows but no state row still reports its documents', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  await query('DELETE FROM sync_workspace_state WHERE workspace_id = $1', ['sync-workspace']);
+  await query(`
+    INSERT INTO yjs_doc_updates (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+  `, ['legacy-row', 'sync-workspace', 'legacy-note', Buffer.from('x'), 1, 'device-a', 1, 10, new Date().toISOString()]);
+
+  const response = await request(app, 'GET', '/sync/state?workspaceId=sync-workspace', users.member);
+  assert.equal(response.statusCode, 200);
+  const state = response.json();
+  assert.equal(state.status, 'empty');
+  assert.equal(state.generation, 0);
+  assert.deepEqual(state.documents.map((document) => document.noteId), ['legacy-note']);
+
+  // The claim must re-provision the missing row, or the workspace can never be
+  // seeded and keeps reporting `empty` forever.
+  const claim = await request(app, 'POST', '/sync/initialize/claim', users.owner, { workspaceId: 'sync-workspace' });
+  assert.equal(claim.statusCode, 200);
+  const { rows } = await query('SELECT status FROM sync_workspace_state WHERE workspace_id = $1', ['sync-workspace']);
+  assert.equal(rows[0]?.status, 'initializing');
 });
 
 test('unauthenticated state, claim, and complete requests are rejected', async (t) => {
@@ -369,19 +516,35 @@ test('completion rejects the wrong token and atomically initializes an empty map
   assert.deepEqual(state.json().documents, []);
 });
 
-test('reset requires explicit confirmation and audits the destroyed generation', async (t) => {
+test('reset requires explicit confirmation, clears sync state, and keeps vault key params', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
 
+  const now = new Date().toISOString();
+  const vaultId = `reset-vault-${crypto.randomUUID()}`;
+  const vaultBlob = 'encrypted-key-params-that-must-survive-reset';
+  t.after(async () => {
+    await query('DELETE FROM vault_key_params WHERE id = $1', [vaultId]);
+  });
+  await query(
+    `INSERT INTO vault_key_params
+       (id, workspace_id, owner_id, passphrase_hash, key_params_blob, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [vaultId, 'sync-workspace', users.owner, 'bcrypt-proof-hash', vaultBlob, now, now]
+  );
   await query(`
     INSERT INTO sync_document_state
       (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
     VALUES ($1, $2, $3, $4, $5, $6, $7)
-  `, ['sync-workspace', 'doomed-note', 7, 'snapshot-key', 0, 0, new Date().toISOString()]);
+  `, ['sync-workspace', 'doomed-note', 7, 'snapshot-key', 0, 0, now]);
+  await query(`
+    INSERT INTO yjs_doc_updates (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+  `, ['doomed-update', 'sync-workspace', 'doomed-note', Buffer.from('x'), 1, 'device-a', 1, 10, now]);
   await query('UPDATE sync_workspace_state SET status = $1, generation = $2, updated_at = $3 WHERE workspace_id = $4',
-    ['initialized', 7, new Date().toISOString(), 'sync-workspace']);
+    ['initialized', 7, now, 'sync-workspace']);
 
-  // No confirmation flag: refused, nothing destroyed.
+  // No confirmation flag: refused, nothing cleared.
   const noConfirm = await request(app, 'POST', '/sync/initialize/reset', users.owner, { workspaceId: 'sync-workspace' });
   assert.equal(noConfirm.statusCode, 400, noConfirm.body);
   assert.equal((await query('SELECT generation FROM sync_workspace_state WHERE workspace_id = $1', ['sync-workspace'])).rows[0].generation, 7);
@@ -393,15 +556,24 @@ test('reset requires explicit confirmation and audits the destroyed generation',
   assert.equal(wrongId.statusCode, 400, wrongId.body);
   assert.equal((await query('SELECT COUNT(*)::int AS c FROM sync_document_state WHERE workspace_id = $1', ['sync-workspace'])).rows[0].c, 1);
 
-  // Explicit confirmation with the typed workspace id: destroyed.
+  // Explicit confirmation with the typed workspace id: sync state cleared.
   const ok = await request(app, 'POST', '/sync/initialize/reset', users.owner, {
     workspaceId: 'sync-workspace', confirm: true, confirmWorkspaceId: 'sync-workspace',
   });
   assert.equal(ok.statusCode, 200, ok.body);
   assert.equal((await query('SELECT COUNT(*)::int AS c FROM sync_document_state WHERE workspace_id = $1', ['sync-workspace'])).rows[0].c, 0);
+  assert.equal((await query('SELECT COUNT(*)::int AS c FROM yjs_doc_updates WHERE workspace_id = $1', ['sync-workspace'])).rows[0].c, 0);
   assert.equal((await query('SELECT generation FROM sync_workspace_state WHERE workspace_id = $1', ['sync-workspace'])).rows[0].generation, 0);
 
-  // The destroyed generation is audited.
+  // Members need the vault key params after a reset to rejoin the workspace.
+  assert.deepEqual(
+    (await query('SELECT id, key_params_blob FROM vault_key_params WHERE workspace_id = $1', ['sync-workspace'])).rows,
+    [{ id: vaultId, key_params_blob: vaultBlob }]
+  );
+  const state = await request(app, 'GET', '/sync/state?workspaceId=sync-workspace', users.member);
+  assert.equal(state.json().vault?.id, vaultId);
+
+  // The cleared generation is audited.
   await new Promise((resolve) => setTimeout(resolve, 150));
   const auditRows = (await query(
     "SELECT action FROM audit_logs WHERE workspace_id = $1 AND action = 'sync_state_reset'",
@@ -473,6 +645,60 @@ test('snapshot-urls returns presigned URLs for batch upload', async (t) => {
   assert.ok(body.urls['meta'].key.startsWith('yjs/sync-workspace/meta/'));
 });
 
+test('stale initialization uploads cannot overwrite the completed generation', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const original = { presignPut: r2.presignPut, stat: r2.stat };
+  const objects = new Map();
+  r2.presignPut = async (key) => `https://storage.test/${encodeURIComponent(key)}`;
+  r2.stat = async (key) => objects.has(key) ? { sizeBytes: objects.get(key).length } : null;
+  t.after(() => Object.assign(r2, original));
+
+  const firstClaim = await request(app, 'POST', '/sync/initialize/claim', users.owner, {
+    workspaceId: 'sync-workspace',
+  });
+  const firstUrls = await request(app, 'POST', '/sync/initialize/snapshot-urls', users.owner, {
+    workspaceId: 'sync-workspace',
+    token: firstClaim.json().token,
+    noteIds: ['racing-note'],
+  });
+  const firstUpload = firstUrls.json().urls['racing-note'];
+
+  await query('UPDATE sync_workspace_state SET initialization_expires_at = $1 WHERE workspace_id = $2', [
+    new Date(Date.now() - 1_000).toISOString(), 'sync-workspace',
+  ]);
+  const secondClaim = await request(app, 'POST', '/sync/initialize/claim', users.owner, {
+    workspaceId: 'sync-workspace',
+  });
+  const secondUrls = await request(app, 'POST', '/sync/initialize/snapshot-urls', users.owner, {
+    workspaceId: 'sync-workspace',
+    token: secondClaim.json().token,
+    noteIds: ['racing-note'],
+  });
+  const secondUpload = secondUrls.json().urls['racing-note'];
+  assert.notEqual(firstUpload.key, secondUpload.key, 'each initialization claim needs an isolated object key');
+
+  const completedBytes = Buffer.from('snapshot-from-current-claim');
+  objects.set(secondUpload.key, completedBytes);
+  const complete = await request(app, 'POST', '/sync/initialize/complete', users.owner, {
+    workspaceId: 'sync-workspace',
+    token: secondClaim.json().token,
+    generation: 1,
+    documents: [{ noteId: 'racing-note', snapshotGeneration: 1, snapshotKey: secondUpload.key }],
+  });
+  assert.equal(complete.statusCode, 200, complete.body);
+
+  // The first client's still-valid presigned PUT completes after initialization.
+  objects.set(firstUpload.key, Buffer.from('stale-snapshot-from-expired-claim'));
+  const row = (await query(
+    'SELECT snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    ['sync-workspace', 'racing-note']
+  )).rows[0];
+  assert.equal(row.snapshot_key, secondUpload.key);
+  assert.deepEqual(objects.get(row.snapshot_key), completedBytes);
+});
+
 test('snapshot-urls rejects invalid token', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
@@ -501,4 +727,138 @@ test('snapshot-urls rejects non-owner', async (t) => {
     noteIds: ['meta'],
   });
   assert.equal(response.statusCode, 403);
+});
+
+
+test('same-generation snapshot promotion cannot overwrite the authoritative object', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const originals = { put: r2.put, stat: r2.stat, del: r2.del };
+  const objects = new Map();
+  r2.put = async (key, body) => { objects.set(key, Buffer.from(body)); };
+  r2.stat = async (key) => objects.has(key) ? { sizeBytes: objects.get(key).length } : null;
+  r2.del = async (key) => { objects.delete(key); };
+  t.after(() => Object.assign(r2, originals));
+
+  const firstBytes = Buffer.from('snapshot-from-device-a');
+  const secondBytes = Buffer.from('stale-snapshot-from-device-b');
+  const payload = (bytes) => ({
+    workspaceId: 'sync-workspace',
+    noteId: 'same-generation-note',
+    generation: 1,
+    snapshotTs: 100,
+    data: bytes.toString('base64'),
+  });
+
+  const first = await request(app, 'POST', '/sync/snapshot-promote', users.owner, payload(firstBytes));
+  assert.equal(first.statusCode, 200, first.body);
+  const firstKey = first.json().key;
+
+  const staleRetry = await request(app, 'POST', '/sync/snapshot-promote', users.owner, payload(secondBytes));
+  assert.equal(staleRetry.statusCode, 200, staleRetry.body);
+  assert.equal(staleRetry.json().key, firstKey, 'the response should identify the snapshot still recorded by the server');
+  assert.deepEqual(objects.get(firstKey), firstBytes, 'a stale same-generation upload must not replace the stored snapshot');
+  const state = await query(
+    'SELECT snapshot_generation, snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    ['sync-workspace', 'same-generation-note']
+  );
+  assert.deepEqual(state.rows[0], { snapshot_generation: 1, snapshot_key: firstKey });
+});
+
+
+
+test('initialization completion refuses to bind a note already owned by another workspace', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const foreignWorkspaceId = `sync-foreign-${crypto.randomUUID()}`;
+  const noteId = 'initialization-cross-workspace-note';
+  const now = new Date().toISOString();
+  await query(
+    'INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)',
+    [foreignWorkspaceId, 'encrypted-name', users.owner, now]
+  );
+  await query(
+    'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)',
+    [foreignWorkspaceId, users.owner, 'owner', now]
+  );
+  await query(
+    `INSERT INTO sync_document_state
+       (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+     VALUES ($1, $2, 1, 'existing-snapshot', 0, 0, $3)`,
+    [foreignWorkspaceId, noteId, now]
+  );
+
+  const originalStat = r2.stat;
+  r2.stat = async () => ({ sizeBytes: 1 });
+  t.after(() => { r2.stat = originalStat; });
+
+  const claim = await request(app, 'POST', '/sync/initialize/claim', users.owner, { workspaceId: 'sync-workspace' });
+  const response = await request(app, 'POST', '/sync/initialize/complete', users.owner, {
+    workspaceId: 'sync-workspace',
+    token: claim.json().token,
+    generation: 1,
+    documents: [{
+      noteId,
+      snapshotGeneration: 1,
+      snapshotKey: `yjs/sync-workspace/${noteId}/1.yjs`,
+    }],
+  });
+
+  assert.equal(response.statusCode, 409);
+  assert.equal(response.json().error, 'note_workspace_mismatch');
+  assert.equal((await query(
+    'SELECT COUNT(*)::int AS count FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    ['sync-workspace', noteId]
+  )).rows[0].count, 0);
+  assert.equal((await query(
+    'SELECT status FROM sync_workspace_state WHERE workspace_id = $1',
+    ['sync-workspace']
+  )).rows[0].status, 'initializing');
+});
+
+
+test('snapshot promotion refuses to create a second workspace binding for a note', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const foreignWorkspaceId = `sync-promote-foreign-${crypto.randomUUID()}`;
+  const noteId = 'snapshot-promote-cross-workspace-note';
+  const now = new Date().toISOString();
+  await query(
+    'INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)',
+    [foreignWorkspaceId, 'encrypted-name', users.owner, now]
+  );
+  await query(
+    'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)',
+    [foreignWorkspaceId, users.owner, 'owner', now]
+  );
+  const original = { put: r2.put, stat: r2.stat, del: r2.del };
+  const objects = new Map();
+  r2.put = async (key, body) => { objects.set(key, Buffer.from(body)); };
+  r2.stat = async (key) => objects.has(key) ? { sizeBytes: objects.get(key).length } : null;
+  r2.del = async (key) => { objects.delete(key); };
+  t.after(() => Object.assign(r2, original));
+  await query(
+    `INSERT INTO sync_document_state
+       (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
+     VALUES ('sync-workspace', $1, 1, 'existing-snapshot', 0, 0, $2)`,
+    [noteId, now]
+  );
+
+  const response = await request(app, 'POST', '/sync/snapshot-promote', users.owner, {
+    workspaceId: foreignWorkspaceId,
+    noteId,
+    generation: 2,
+    data: Buffer.from('foreign-snapshot').toString('base64'),
+  });
+
+  assert.equal(response.statusCode, 409);
+  assert.equal(response.json().error, 'note_workspace_mismatch');
+  assert.equal((await query(
+    'SELECT COUNT(*)::int AS count FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    [foreignWorkspaceId, noteId]
+  )).rows[0].count, 0);
+  assert.equal((await query(
+    'SELECT snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    ['sync-workspace', noteId]
+  )).rows[0].snapshot_key, 'existing-snapshot');
 });

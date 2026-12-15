@@ -1,5 +1,8 @@
 'use strict';
 
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
+
 // SC-3-05: the OIDC fetch guard must judge RESOLVED addresses, not hostname
 // literals — a public DNS name that rebinds to 169.254.169.254 otherwise slips
 // past a literal blocklist.

@@ -12,6 +12,8 @@ const Module = require('node:module');
 
 const repoRoot = path.resolve(__dirname, '..');
 process.env.NODE_ENV = 'test';
+// These fixtures sign in with password credentials, which are opt-in (S-15).
+process.env.LEGACY_AUTH_ENABLED = 'true';
 const relayPath = path.join(repoRoot, 'src/ws-relay-redis.js');
 const CHANNEL = 'beaver:ws-relay';
 

@@ -16,6 +16,7 @@ const {
   decodeAssetKey,
 } = require('./assets-shared');
 const { registerAssetProxyRoutes } = require('./assets-proxy');
+const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 const { registerAssetPresignRoutes } = require('./assets-presign');
 
 async function assetRoutes(app) {
@@ -275,6 +276,7 @@ async function assetRoutes(app) {
       );
     }
 
+    emitWebhookEvent('asset.uploaded', { accountId: req.userId, workspaceId: req.workspaceId ?? null, assetKey, sizeBytes });
     return reply.status(201).send({ assetKey, sizeBytes });
   });
 

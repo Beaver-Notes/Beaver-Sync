@@ -6,6 +6,7 @@ const { NoteComment, NoteCommentReaction, NoteInvitation } = require('../models'
 const { query } = require('../db');
 const { publishUserNotification } = require('../lib/user-notifications');
 const { resolveNoteAccess } = require('../lib/note-access');
+const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 
 const BODY_LIMIT = parseInt(process.env.COMMENTS_BODY_LIMIT_BYTES ?? '8192', 10);
 
@@ -157,6 +158,12 @@ async function commentRoutes(app) {
 
     const payload = comment.toJSON();
     payload.reactions = [];
+    emitWebhookEvent('note.comment.created', {
+      accountId: req.userId,
+      workspaceId: null,
+      noteId,
+      commentId: comment.id ?? null,
+    });
 
     // Tell the readers. A mentioned user gets its own kind so the client can
     // word it differently; the rest just hear a comment landed. A team note has

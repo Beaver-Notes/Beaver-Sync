@@ -1,16 +1,36 @@
 'use strict';
 
-const { query } = require('../db');
+const { query, transaction } = require('../db');
+const {
+  bindingIdAmong,
+  lockNoteBindings,
+  findNoteBindingConflicts,
+} = require('./note-binding');
 
 // Read/query side of the yjs update journal: page loads, deletes, and
 // sync-state bookkeeping.
 
 const MAX_PULL_PAGE_SIZE = 500;
 
-// Maximum age (ms) for a checkpoint to be considered fresh.
-// Checkpoints older than this are treated as stale and the server returns
-// `stale: true` so the client clears them and does a full re-pull.
-const MAX_CURSOR_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+// Advisory cursor age (ms). A checkpoint older than this is not trusted: the page
+// is served from the start of the journal and flagged `stale: true` so the client
+// replaces its cursor. Withholding the page instead made a device that slept past
+// the window receive nothing at all until it cleared its own state.
+const MAX_CURSOR_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+// Resolve a request checkpoint to `{ devices, stale }`. An expired cursor is
+// dropped so the caller re-reads from the beginning, and reported stale.
+function resolveCheckpoint(checkpoint) {
+  const devices = checkpoint || {};
+  if (Object.keys(devices).length > 0) {
+    const maxTs = Math.max(...Object.values(devices).map((v) => v.ts));
+    if (Date.now() - maxTs > MAX_CURSOR_AGE_MS) {
+      console.log(`[pull-batch] stale cursor (age=${Date.now() - maxTs}ms, max=${MAX_CURSOR_AGE_MS}ms) -> full page`);
+      return { devices: {}, stale: true };
+    }
+  }
+  return { devices, stale: false };
+}
 
 async function getWorkspaceSyncState(workspaceId) {
   const { rows } = await query('SELECT * FROM sync_workspace_state WHERE workspace_id = $1', [workspaceId]);
@@ -47,17 +67,7 @@ async function loadUpdatesAfter(workspaceId, noteId, checkpoint, limit, sinceTs 
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PULL_PAGE_SIZE) {
     throw new RangeError(`pull page size must be between 1 and ${MAX_PULL_PAGE_SIZE}`);
   }
-  const devices = checkpoint || {};
-  const hasCheckpoint = Object.keys(devices).length > 0;
-
-  // --- Cursor expiry: reject checkpoints older than MAX_CURSOR_AGE_MS ---
-  if (hasCheckpoint) {
-    const maxTs = Math.max(...Object.values(devices).map((v) => v.ts));
-    if (Date.now() - maxTs > MAX_CURSOR_AGE_MS) {
-      console.log(`[pull-batch] note=${noteId} stale cursor (age=${Date.now() - maxTs}ms, max=${MAX_CURSOR_AGE_MS}ms)`);
-      return { updates: [], nextCheckpoint: {}, hasMore: false, stale: true };
-    }
-  }
+  const { devices, stale } = resolveCheckpoint(checkpoint);
 
   const conditions = [];
   const params = [workspaceId, noteId];
@@ -113,7 +123,7 @@ async function loadUpdatesAfter(workspaceId, noteId, checkpoint, limit, sinceTs 
     updates: page,
     nextCheckpoint: last ? nextCheckpoint : {},
     hasMore,
-    stale: false,
+    stale,
   };
 }
 
@@ -128,17 +138,9 @@ async function loadUpdatesBatch(workspaceId, requests, sinceTs = 0) {
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PULL_PAGE_SIZE) {
       throw new RangeError(`pull page size must be between 1 and ${MAX_PULL_PAGE_SIZE}`);
     }
-    const devices = checkpoint || {};
-    if (Object.keys(devices).length > 0) {
-      const maxTs = Math.max(...Object.values(devices).map((v) => v.ts));
-      if (Date.now() - maxTs > MAX_CURSOR_AGE_MS) {
-        console.log(`[pull-batch] note=${noteId} stale cursor (age=${Date.now() - maxTs}ms, max=${MAX_CURSOR_AGE_MS}ms)`);
-        pages.set(noteId, { updates: [], nextCheckpoint: {}, hasMore: false, stale: true });
-        continue;
-      }
-    }
+    const { devices, stale } = resolveCheckpoint(checkpoint);
     // First request per note wins: a duplicate id would double its rows.
-    if (!pending.has(noteId)) pending.set(noteId, { noteId, devices, limit });
+    if (!pending.has(noteId)) pending.set(noteId, { noteId, devices, limit, stale });
   }
 
   if (pending.size > 0) {
@@ -208,7 +210,7 @@ async function loadUpdatesBatch(workspaceId, requests, sinceTs = 0) {
         updates: page,
         nextCheckpoint: page.length ? nextCheckpoint : {},
         hasMore,
-        stale: false,
+        stale: entry.stale,
       });
     }
   }
@@ -347,22 +349,29 @@ async function promoteDocumentSyncState(workspaceId, noteId, expectedGeneration,
 // recorded equal-or-newer generation is an idempotent no-op.
 async function advanceDocumentSyncState(workspaceId, noteId, generation, key, snapshotTs, checkpoint) {
   const now = new Date().toISOString();
-  const { rowCount } = await query(`
-    UPDATE sync_document_state
-    SET snapshot_generation = $1, snapshot_key = $2,
-        checkpoint_ts = COALESCE($3, checkpoint_ts),
-        checkpoint_sequence = COALESCE($4, checkpoint_sequence),
-        snapshot_ts = $5, updated_at = $6
-    WHERE workspace_id = $7 AND note_id = $8 AND snapshot_generation < $1
-  `, [generation, key, checkpoint?.ts ?? null, checkpoint?.sequence ?? null, snapshotTs ?? 0, now, workspaceId, noteId]);
-  if (rowCount === 1) return true;
-  const { rowCount: insertCount } = await query(`
-    INSERT INTO sync_document_state
-      (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, snapshot_ts, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-    ON CONFLICT (workspace_id, note_id) DO NOTHING
-  `, [workspaceId, noteId, generation, key, checkpoint?.ts ?? 0, checkpoint?.sequence ?? 0, snapshotTs ?? 0, now]);
-  return insertCount === 1;
+  return transaction(async (client) => {
+    const bindingIds = await lockNoteBindings(client, [noteId]);
+    const conflicts = await findNoteBindingConflicts(client, workspaceId, bindingIds);
+    const bindingId = bindingIdAmong(noteId, bindingIds);
+    if (conflicts.has(bindingId)) return { advanced: false, conflict: true };
+
+    const { rowCount } = await client.query(`
+      UPDATE sync_document_state
+      SET snapshot_generation = $1, snapshot_key = $2,
+          checkpoint_ts = COALESCE($3, checkpoint_ts),
+          checkpoint_sequence = COALESCE($4, checkpoint_sequence),
+          snapshot_ts = $5, updated_at = $6
+      WHERE workspace_id = $7 AND note_id = $8 AND snapshot_generation < $1
+    `, [generation, key, checkpoint?.ts ?? null, checkpoint?.sequence ?? null, snapshotTs ?? 0, now, workspaceId, noteId]);
+    if (rowCount === 1) return { advanced: true, conflict: false };
+    const { rowCount: insertCount } = await client.query(`
+      INSERT INTO sync_document_state
+        (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, snapshot_ts, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      ON CONFLICT (workspace_id, note_id) DO NOTHING
+    `, [workspaceId, noteId, generation, key, checkpoint?.ts ?? 0, checkpoint?.sequence ?? 0, snapshotTs ?? 0, now]);
+    return { advanced: insertCount === 1, conflict: false };
+  });
 }
 
 async function deleteJournalRows(workspaceId, noteId, rows) {

@@ -30,11 +30,12 @@ async function userIsMemberOfNoteWorkspace(userId, noteId) {
 // is a member of the workspace that owns the note). Otherwise only the caller's
 // own commits, which covers personal notes and a pusher who is not a workspace
 // member.
-async function listHistory({ userId, noteIdHash, before, cutoffTs, limit, allAccounts = false }) {
+async function listHistory({ userId, noteIdHash, before, beforeId, cutoffTs, limit, allAccounts = false }) {
   const params = [noteIdHash];
   let sql = `
     SELECT
       commits.commit_id AS commitId,
+      commits.account_id AS authorId,
       commits.device_id AS deviceId,
       commits.clock,
       commits.ts,
@@ -52,12 +53,23 @@ async function listHistory({ userId, noteIdHash, before, cutoffTs, limit, allAcc
   }
   if (before) {
     params.push(before.toISOString());
-    sql += ` AND commits.created_at < $${params.length}`;
+    const beforeParam = params.length;
+    if (beforeId) {
+      params.push(beforeId);
+      sql += ` AND (commits.created_at < $${beforeParam} OR (commits.created_at = $${beforeParam} AND commits.commit_id < $${params.length}))`;
+    } else {
+      sql += ` AND commits.created_at < $${beforeParam}`;
+    }
   }
   const nowMs = Date.now();
   if (cutoffTs > 0) {
-    params.push(cutoffTs);
-    sql += ` AND commits.ts >= $${params.length}`;
+    // S-04: the retention window is the server's `created_at`, not the
+    // client-supplied `ts`. A client that backdates `ts` can only change where
+    // its commit sorts inside the window, not whether it is inside it, so a plan
+    // window cannot be bypassed by dating an upload into it. `ts` stays the
+    // ordering key above, which is what multi-device backfill needs.
+    params.push(new Date(cutoffTs).toISOString());
+    sql += ` AND commits.created_at >= $${params.length}`;
   }
   // `ts` is client-supplied, so a wildly future-dated commit would otherwise
   // park itself outside the window forever. Allow real clock skew: a device
@@ -65,10 +77,34 @@ async function listHistory({ userId, noteIdHash, before, cutoffTs, limit, allAcc
   params.push(nowMs + FUTURE_TS_TOLERANCE_MS);
   sql += ` AND commits.ts <= $${params.length}`;
   params.push(limit);
-  sql += ` ORDER BY commits.created_at DESC LIMIT $${params.length}`;
+  sql += ` ORDER BY commits.created_at DESC, commits.commit_id DESC LIMIT $${params.length}`;
 
   const { rows } = await query(sql, params);
   return rows;
 }
 
-module.exports = { listHistory, userIsMemberOfNoteWorkspace };
+// Server-trusted authors for note-key recovery proof. `ts` is client-supplied
+// and forgeable; `created_at` is set by the database. Only commits written by
+// the note's owner/inviter BEFORE the recipient's grant may prove a recovered
+// key — a collaborator can wrap a self-chosen key to anyone, so its own later
+// commit is not proof of the original note key.
+async function trustedCommitAuthors(noteId, recipientId) {
+  const { rows } = await query(`
+    SELECT DISTINCT author_id, granted_at FROM (
+    SELECT w.owner_id AS author_id, i.created_at AS granted_at
+      FROM note_invitations i
+      JOIN workspaces w ON w.id = i.workspace_id
+     WHERE i.note_id = $1 AND i.user_id = $2 AND i.workspace_id IS NOT NULL
+    UNION ALL
+    SELECT i.invited_by AS author_id, i.created_at AS granted_at
+      FROM note_invitations i
+     WHERE i.note_id = $1 AND i.user_id = $2 AND i.invited_by IS NOT NULL
+    ) AS authors
+  `, [noteId, recipientId]);
+  return rows.map((r) => ({
+    authorId: r.author_id,
+    grantedAt: r.granted_at ? new Date(r.granted_at).getTime() : null,
+  }));
+}
+
+module.exports = { listHistory, userIsMemberOfNoteWorkspace, trustedCommitAuthors };

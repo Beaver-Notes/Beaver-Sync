@@ -185,23 +185,26 @@ async function adminRoutes(app) {
       return reply.status(400).send({ error: 'invalid_hash', message: 'Valid session hash required.' });
     }
 
+    const session = await Session.findOne({ idHash: sessionHash }).lean();
+    if (!session) {
+      return reply.status(404).send({ error: 'not_found', message: 'Session not found.' });
+    }
+
     if (!isEnterpriseMode()) {
       // Org-first, like the gate at admin.js:33. Reading only the account subscription
       // refuses a workspace owner whose team plan is carried by the org subscription,
-      // which is how every team org is provisioned.
+      // which is how every team org is provisioned. The workspace comes from the
+      // session being revoked, not from a route param that does not exist here.
       const { Subscription, OrgSubscription } = require('../models');
       const sub = await Subscription.findOne({ accountId: req.userId }).lean();
-      const ws = await Workspace.findById(req.params.id, { orgId: 1 }).lean();
+      const ws = session.workspaceId
+        ? await Workspace.findById(session.workspaceId, { orgId: 1 }).lean()
+        : null;
       const orgSub = ws?.orgId ? await OrgSubscription.findOne({ orgId: ws.orgId }).lean() : null;
       const plan = resolvePlanForAccount({ orgSub, sub });
       if (plan !== 'team' && plan !== 'enterprise') {
         return reply.status(403).send({ error: 'forbidden', message: 'Team or Enterprise plan required.' });
       }
-    }
-
-    const session = await Session.findOne({ idHash: sessionHash }).lean();
-    if (!session) {
-      return reply.status(404).send({ error: 'not_found', message: 'Session not found.' });
     }
 
     if (session.accountId !== req.userId) {

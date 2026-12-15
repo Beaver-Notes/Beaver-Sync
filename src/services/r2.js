@@ -121,6 +121,14 @@ const r2 = new S3Client({
   // an auth-failure's clothes. "WHEN_REQUIRED" only checksums when the bucket
   // demands it, so the signature covers the body the client actually sends.
   requestChecksumCalculation: "WHEN_REQUIRED",
+  // The response side has the same shape and the opposite effect: the default
+  // adds `x-amz-checksum-mode=ENABLED` to a GetObject request, which lands in
+  // the canonical query string of every presigned download URL. S3-compatible
+  // stores that do not know the parameter (SeaweedFS) leave it out of their own
+  // canonical query and answer `SignatureDoesNotMatch` — measured on this stack
+  // for an object that exists and streams fine, so every presigned snapshot
+  // download failed with a 403 that reads as "forbidden" in the client log.
+  responseChecksumValidation: "WHEN_REQUIRED",
   credentials: {
     accessKeyId: storageConfig.accessKeyId,
     secretAccessKey: storageConfig.secretAccessKey,
@@ -140,6 +148,9 @@ const r2Public = publicEndpoint !== storageConfig.endpoint
       // See the note on the internal client above: the default CRC32 checksum
       // is what made every presigned URL fail with a 403 on upload.
       requestChecksumCalculation: "WHEN_REQUIRED",
+      // …and `x-amz-checksum-mode` is what made every presigned download fail
+      // the same way.
+      responseChecksumValidation: "WHEN_REQUIRED",
       credentials: {
         accessKeyId: storageConfig.accessKeyId,
         secretAccessKey: storageConfig.secretAccessKey,

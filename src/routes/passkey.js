@@ -12,6 +12,9 @@ const { Account, Credential, Subscription, WebAuthnChallenge } = require('../mod
 const mlkem = require('../lib/mlkem');
 const { createSession, createRefreshToken, setSessionCookieIfAvailable, validateSession } = require('../middleware/auth');
 const { createEmailHash } = require('../lib/crypto');
+const { validatePublicKey } = require('../lib/recipient-wrap');
+const { createSignupAccount } = require('../lib/account-workspace-lifecycle');
+const { isEnterpriseMode } = require('../lib/license');
 
 async function isAuthenticatedAs(req, accountId) {
   let rawId = null;
@@ -47,6 +50,9 @@ const BeginRegisterSchema = z.object({
 
 const CompleteRegisterSchema = z.object({
   email: z.string().email('Invalid email address').max(254),
+  deviceLabel: z.string().min(1).max(128).optional(),
+  kemPublicKey: z.string().max(4096).optional(),
+  workspaceId: z.string().regex(/^[a-zA-Z0-9_-]{1,256}$/).optional(),
   registrationResponse: z.object({}).passthrough(),
 });
 
@@ -156,7 +162,10 @@ async function passkeyRoutes(app) {
     const emailHash = createEmailHash(email);
     const { registrationResponse } = parsed.data;
 
-    const challengeDoc = await WebAuthnChallenge.findOneAndDelete({ emailHmac: emailHash });
+    const challengeDoc = await WebAuthnChallenge.findOneAndDelete({
+      emailHmac: emailHash,
+      expiresAt: { $gt: new Date() },
+    });
     if (!challengeDoc) {
       app.recordSecurityEvent(req, 'passkey_expired_challenge', { emailHash });
       return reply.status(400).send({ error: 'challenge_expired', message: 'Challenge expired or not found.' });
@@ -200,35 +209,63 @@ async function passkeyRoutes(app) {
 
     let accountId;
     let kdfSalt;
+    let signup = null;
     if (!account) {
-      // Pending signup: the account row is only bound now, after the ceremony
-      // verified. The email is sealed the same way /auth/register seals it —
-      // this is what makes a later password reset possible for passkey-only
-      // accounts, closing the "squat with no recovery path" half of SC-3-04.
+      const kemPublicKey = parsed.data.kemPublicKey;
+      const deviceId = req.headers['x-device-id'];
+      if (!validatePublicKey(kemPublicKey)) {
+        return reply.status(400).send({ error: 'validation_error', message: 'A valid kemPublicKey is required for signup.' });
+      }
+      if (typeof deviceId !== 'string' || !deviceId.trim() || deviceId.length > 255) {
+        return reply.status(400).send({ error: 'validation_error', message: 'X-Device-Id header is required for signup.' });
+      }
+
+      // The account row is only bound after WebAuthn verification. Account,
+      // credential, subscription, workspace, membership, sync state, and the
+      // signing device's envelope are committed as one lifecycle transaction.
       kdfSalt = require('crypto').randomBytes(32).toString('hex');
-      const created = await Account.create({
-        emailHmac: emailHash,
-        passwordHash: null,
-        kdfSalt,
-        emailSealed: await mlkem.encryptMetadata(email),
-        createdAt: new Date(),
-      });
-      accountId = created.id;
+      const plan = isEnterpriseMode() ? 'enterprise' : 'free';
+      try {
+        signup = await createSignupAccount({
+          accountId: require('crypto').randomUUID(),
+          emailHash,
+          emailSealed: await mlkem.encryptMetadata(email),
+          passwordHash: null,
+          kdfSalt,
+          kemPublicKey,
+          deviceId: deviceId.trim(),
+          plan,
+          workspaceId: parsed.data.workspaceId,
+          credential: {
+            credentialId: credential.id,
+            publicKey: Buffer.from(credential.publicKey).toString('base64url'),
+            signCount: credential.counter ?? 0,
+            deviceLabel,
+          },
+        });
+      } catch (err) {
+        if (err.code === '23505') {
+          return reply.status(409).send({ error: 'registration_failed', message: 'Unable to create Beaver Account with those details.' });
+        }
+        throw err;
+      }
+      accountId = signup.account.id;
+      kdfSalt = signup.account.kdfSalt;
     } else {
       accountId = account.id;
       kdfSalt = account.kdfSalt ?? null;
+      await Credential.create({
+        accountId,
+        credentialId: credential.id,
+        publicKey: Buffer.from(credential.publicKey).toString('base64url'),
+        signCount: credential.counter ?? 0,
+        deviceLabel,
+      });
     }
-
-    await Credential.create({
-      accountId,
-      credentialId: credential.id,
-      publicKey: Buffer.from(credential.publicKey).toString('base64url'),
-      signCount: credential.counter ?? 0,
-      deviceLabel,
-    });
 
     const token = await createSession(accountId, req);
     const refreshToken = await createRefreshToken(accountId, token, req);
+    setSessionCookieIfAvailable(app, reply, token);
 
     return reply.status(201).send({
       // `token` is what the desktop client reads (`performSignIn`); `sessionToken`
@@ -240,7 +277,12 @@ async function passkeyRoutes(app) {
         id: accountId,
         emailHash,
         kdfSalt,
+        ...(signup ? { kemPublicKey: signup.account.kemPublicKey } : {}),
       },
+      ...(signup ? {
+        organization: signup.organization,
+        workspace: signup.workspace,
+      } : {}),
     });
   });
 
@@ -300,7 +342,10 @@ async function passkeyRoutes(app) {
     const emailHash = createEmailHash(email);
     const { authenticationResponse } = parsed.data;
 
-    const challengeDoc = await WebAuthnChallenge.findOneAndDelete({ emailHmac: emailHash });
+    const challengeDoc = await WebAuthnChallenge.findOneAndDelete({
+      emailHmac: emailHash,
+      expiresAt: { $gt: new Date() },
+    });
     if (!challengeDoc) {
       app.recordSecurityEvent(req, 'passkey_expired_challenge', { emailHash });
       return reply.status(400).send({ error: 'challenge_expired', message: 'Challenge expired or not found.' });

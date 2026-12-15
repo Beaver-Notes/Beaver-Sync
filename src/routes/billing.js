@@ -11,6 +11,13 @@ async function billingRoutes(app) {
   const protect = { preHandler: [app.authenticate] };
 
   app.post('/checkout-session', protect, async (req, reply) => {
+    // Payments are off this release; the flag rejects checkout cleanly instead
+    // of reaching Stripe with real keys. Remove the env var to re-enable.
+    if (process.env.BILLING_CHECKOUT_DISABLED === '1') {
+      req.log.warn('audit: checkout attempted while disabled (BILLING_CHECKOUT_DISABLED=1)');
+      return reply.status(503).send({ error: 'checkout_disabled', message: 'Checkout is temporarily unavailable.' });
+    }
+
     const { plan, interval } = req.body || {};
 
     if (!plan || typeof plan !== 'string' || !SELF_SERVE_PLANS.has(plan)) {
@@ -56,6 +63,11 @@ async function billingRoutes(app) {
     // Stripe Tax activation lives in the Stripe dashboard; the env flag is the
     // kill switch so shipping this code cannot break checkout before then.
     const automaticTax = process.env.STRIPE_AUTOMATIC_TAX === '1';
+    if (automaticTax) {
+      // Prod runs pino at warn, so an audit-level line is the only one that
+      // makes "why is there no VAT" debuggable from server logs alone.
+      req.log.warn('audit: checkout automatic tax enabled (STRIPE_AUTOMATIC_TAX=1)');
+    }
     try {
       const session = await stripe.checkout.sessions.create({
         mode: 'subscription',

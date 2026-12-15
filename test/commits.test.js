@@ -252,6 +252,59 @@ test('real POST /commits inserts commit metadata and serves it through list + hi
   await models.Account.deleteOne({ _id: account.id });
 });
 
+test('history pagination includes commits sharing a creation timestamp', async (t) => {
+  const { register } = require('./helpers/factory');
+  const account = await register('pro');
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+  const authorization = await authHeaderFor(account.id);
+
+  const noteId = `pagination-note-${crypto.randomBytes(4).toString('hex')}`;
+  const noteIdHash = createNoteHash(noteId);
+  const ts = Date.now();
+  const createdAt = new Date(ts).toISOString();
+  const commitIds = [
+    `${ts}-device_z-1`,
+    `${ts}-device_m-1`,
+    `${ts}-device_a-1`,
+  ];
+  for (const [index, commitId] of commitIds.entries()) {
+    const deviceId = commitId.slice(commitId.indexOf('-') + 1, commitId.lastIndexOf('-'));
+    await query(
+      `INSERT INTO commits
+        (commit_id, account_id, device_id, note_id_hash, clock, ts, size_bytes, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, 1, $7)`,
+      [commitId, account.id, deviceId, noteIdHash, index + 1, ts, createdAt]
+    );
+  }
+
+  const firstPage = await app.inject({
+    method: 'GET',
+    url: `/commits/history?noteId=${encodeURIComponent(noteId)}&limit=2`,
+    headers: { authorization },
+  });
+  assert.equal(firstPage.statusCode, 200, firstPage.body);
+  assert.deepEqual(
+    firstPage.json().commits.map((commit) => commit.commitid),
+    commitIds.slice(0, 2)
+  );
+  assert.equal(firstPage.json().hasMore, true);
+
+  const cursorCommit = firstPage.json().commits.at(-1);
+  const before = Date.parse(cursorCommit.createdat);
+  const secondPage = await app.inject({
+    method: 'GET',
+    url: `/commits/history?noteId=${encodeURIComponent(noteId)}&limit=2&before=${before}&beforeId=${encodeURIComponent(cursorCommit.commitid)}`,
+    headers: { authorization },
+  });
+  assert.equal(secondPage.statusCode, 200, secondPage.body);
+  assert.deepEqual(
+    secondPage.json().commits.map((commit) => commit.commitid),
+    commitIds.slice(2)
+  );
+  assert.equal(secondPage.json().hasMore, false);
+});
+
 test('envelope missing cipher is rejected with 400', async (t) => {
   const app = await makeApp();
   t.after(async () => { await app.close(); });
@@ -534,4 +587,61 @@ test('a foreign-account commit-id collision is a conflict, not a silent already_
   });
   assert.equal(retry.statusCode, 200, retry.body);
   assert.equal(retry.json().status, 'already_exists');
+});
+
+test('history marks only pre-grant owner commits as trusted recovery proof (C-06)', async (t) => {
+  const { register, authHeaders } = require('./helpers/factory');
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const workspaceId = `ws-${crypto.randomUUID()}`;
+  const noteId = `trust-note-${crypto.randomBytes(4).toString('hex')}`;
+  const owner = await register('pro');
+  const recipient = await register('pro');
+  await query('UPDATE subscriptions SET storage_quota_bytes = 50000000000 WHERE account_id = $1', [owner.id]);
+  await models.Workspace.create({ id: workspaceId, nameEncrypted: 'n', ownerId: owner.id, createdAt: new Date() });
+  await models.WorkspaceMember.create({ workspaceId, accountId: owner.id, role: 'owner', createdAt: new Date() });
+  await models.WorkspaceMember.create({ workspaceId, accountId: recipient.id, role: 'editor', createdAt: new Date() });
+  await query(
+    `INSERT INTO yjs_doc_updates (id, workspace_id, note_id, update_data, update_encrypted, device_id, clock, ts, created_at)`
+    + ` VALUES ($1,$2,$3,$4,1,$5,$6,$7,$8)`,
+    [crypto.randomUUID(), workspaceId, noteId, Buffer.from('x'), 'd_owner', 1, Date.now(), new Date().toISOString()]
+  );
+  // Grant is recorded in the future so both commits predate it by server time.
+  const grantedAt = new Date(Date.now() + 60000).toISOString();
+  await query(
+    `INSERT INTO note_invitations (note_id, user_id, invited_by, role, created_at, workspace_id) VALUES ($1,$2,$3,'editor',$4,$5)`
+    + ` ON CONFLICT DO NOTHING`,
+    [noteId, recipient.id, owner.id, grantedAt, workspaceId]
+  );
+  const ownerHeaders = await authHeaders(owner.id);
+  const recipientHeaders = await authHeaders(recipient.id);
+  r2.put = async () => {};
+  const makeCommit = async (account, deviceId, role) => {
+    const ts = Date.now();
+    const cid = `${ts}-${deviceId}-1`;
+    const res = await app.inject({
+      method: 'POST', url: '/commits',
+      headers: { ...(account.id === owner.id ? ownerHeaders : recipientHeaders), 'x-device-id': deviceId, 'x-note-id': noteId },
+      payload: JSON.stringify({ id: cid, deviceId, clock: 1, ts, payload: { v: 3, nonce: 'aaaaaaaaaaaaaaaa', cipher: role } })
+    });
+    assert.equal(res.statusCode, 201, res.body);
+  };
+  await makeCommit(owner, 'd_owner', 'owner');
+  // Recipient's own commit is a collaborator-authored row: never proof.
+  await makeCommit(recipient, 'd_recipient', 'forged');
+  const history = await app.inject({
+    method: 'GET', url: `/commits/history?noteId=${encodeURIComponent(noteId)}`, headers: recipientHeaders
+  });
+  assert.equal(history.statusCode, 200, history.body);
+  const trustedAuthors = history.json().trustedAuthors;
+  assert.ok(Array.isArray(trustedAuthors), 'trustedAuthors present');
+  const ownerEntry = trustedAuthors.find((a) => (a.authorId ?? a.authorid) === owner.id);
+  assert.ok(ownerEntry, 'owner is a trusted author');
+  const grantedMs = new Date(ownerEntry.grantedAt ?? ownerEntry.grantedat).getTime();
+  const commits = history.json().commits;
+  const ownerCommit = commits.find((c) => (c.authorId ?? c.authorid) === owner.id);
+  const recipientCommit = commits.find((c) => (c.authorId ?? c.authorid) === recipient.id);
+  assert.ok(ownerCommit && recipientCommit, 'both commits visible');
+  assert.ok(new Date(ownerCommit.createdAt ?? ownerCommit.createdat).getTime() <= grantedMs);
+  assert.equal(trustedAuthors.some((a) => (a.authorId ?? a.authorid) === recipient.id), false);
 });
