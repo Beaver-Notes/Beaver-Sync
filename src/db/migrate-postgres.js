@@ -79,6 +79,13 @@ async function ensureSchema() {
     try {
       await query('ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS color TEXT');
     } catch {}
+    // Organisations get the same optional icon/colour as workspaces.
+    try {
+      await query('ALTER TABLE organizations ADD COLUMN IF NOT EXISTS emoji TEXT');
+    } catch {}
+    try {
+      await query('ALTER TABLE organizations ADD COLUMN IF NOT EXISTS color TEXT');
+    } catch {}
     try {
       await query('ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS org_id TEXT REFERENCES organizations(id)');
     } catch {}

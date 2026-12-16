@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS organizations (
   id TEXT PRIMARY KEY,
   name_encrypted TEXT NOT NULL,
   slug TEXT UNIQUE,
+  emoji TEXT,
+  color TEXT,
   created_at TEXT NOT NULL
 );
 

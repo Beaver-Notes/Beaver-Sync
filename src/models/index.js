@@ -350,7 +350,7 @@ const ALLOWED_COLUMNS = {
     'emojis_iv', 'created_at']),
   note_activity: new Set(['id', 'note_id', 'author_id', 'kind', 'content_encrypted',
     'content_iv', 'created_at']),
-  organizations: new Set(['id', 'name_encrypted', 'slug', 'created_at']),
+  organizations: new Set(['id', 'name_encrypted', 'slug', 'emoji', 'color', 'created_at']),
   org_members: new Set(['org_id', 'account_id', 'role', 'created_at']),
   org_subscriptions: new Set(['id', 'org_id', 'plan', 'status', 'seats', 'provider', 'renews_at',
     'stripe_customer_id', 'stripe_subscription_id', 'storage_quota_bytes', 'storage_used_bytes',

@@ -1,7 +1,8 @@
 'use strict';
 
 const crypto = require('crypto');
-const { Organization, OrgMember, OrgSubscription, Workspace, WorkspaceMember, OrgKey, OrgInvite, Session } = require('../models');
+const { Organization, OrgMember, OrgSubscription, Workspace, WorkspaceMember, OrgKey, OrgInvite, Session, Account } = require('../models');
+const { validateEmoji, validateColor } = require('../lib/decoration');
 const { createEmptyState } = require('../repositories/syncWorkspaceState');
 const { requireOrgMember, requireOrgAdmin, requireOrgOwner } = require('../middleware/org');
 const { orderEnvelopes, selectScalarEnvelope } = require('../repositories/workspaceKeys');
@@ -79,6 +80,8 @@ async function organizationRoutes(app) {
         id: org.id,
         nameEncrypted: org.nameEncrypted,
         slug: org.slug,
+        emoji: org.emoji || null,
+        color: org.color || null,
         role: membership.role,
         wrappedKey: envelopeMap[org.id] || null,
         createdAt: org.createdAt,
@@ -89,9 +92,23 @@ async function organizationRoutes(app) {
   });
 
   app.post('/', protect, async (req, reply) => {
-    const { nameEncrypted, recipients, slug: clientSlug } = req.body || {};
+    const { nameEncrypted, recipients, slug: clientSlug, emoji, color } = req.body || {};
     if (!nameEncrypted || typeof nameEncrypted !== 'string' || !nameEncrypted.trim()) {
       return reply.status(400).send({ error: 'name_required' });
+    }
+    let validatedEmoji = null;
+    let validatedColor = null;
+    if (emoji !== undefined && emoji !== null) {
+      validatedEmoji = validateEmoji(emoji);
+      if (!validatedEmoji) {
+        return reply.status(400).send({ error: 'validation_error', message: 'Invalid emoji.' });
+      }
+    }
+    if (color !== undefined && color !== null) {
+      validatedColor = validateColor(color);
+      if (!validatedColor) {
+        return reply.status(400).send({ error: 'validation_error', message: 'Invalid color. Must be a 3-, 6-, or 8-digit hex color.' });
+      }
     }
     if (!Array.isArray(recipients) || !recipients.some((r) => r.userId === req.userId)) {
       return reply.status(400).send({ error: 'validation_error', message: 'recipients must include the owner.' });
@@ -108,7 +125,7 @@ async function organizationRoutes(app) {
       : `org-${orgId}`;
 
     try {
-      await Organization.create({ id: orgId, nameEncrypted: nameEncrypted.trim(), slug, createdAt: new Date() });
+      await Organization.create({ id: orgId, nameEncrypted: nameEncrypted.trim(), slug, emoji: validatedEmoji, color: validatedColor, createdAt: new Date() });
     } catch (err) {
       if (String(err?.message ?? err).toLowerCase().includes('unique')) {
         return reply.status(409).send({ error: 'slug_taken', message: 'That slug is already in use.' });
@@ -146,6 +163,8 @@ async function organizationRoutes(app) {
       id: orgId,
       nameEncrypted,
       slug,
+      emoji: validatedEmoji,
+      color: validatedColor,
       role: 'owner',
       workspace: { id: workspace.id, nameEncrypted: '' },
     });
@@ -173,6 +192,8 @@ async function organizationRoutes(app) {
       nameEncrypted: org.nameEncrypted,
       wrappedKey: envelope?.wrappedKey || null,
       slug: org.slug,
+      emoji: org.emoji || null,
+      color: org.color || null,
       role: req.orgRole,
       subscription: subscription ? {
         plan: subscription.plan,
@@ -194,12 +215,30 @@ async function organizationRoutes(app) {
   });
 
   app.patch('/:id', { preHandler: [app.authenticate, requireOrgAdmin] }, async (req, reply) => {
-    const { nameEncrypted } = req.body || {};
-    if (nameEncrypted) {
+    const { nameEncrypted, emoji, color } = req.body || {};
+    const update = {};
+    if (nameEncrypted !== undefined) {
       if (typeof nameEncrypted !== 'string' || !nameEncrypted.trim()) {
         return reply.status(400).send({ error: 'name_required' });
       }
-      await Organization.updateOne({ _id: req.orgId }, { $set: { name_encrypted: nameEncrypted.trim() } });
+      update.name_encrypted = nameEncrypted.trim();
+    }
+    if (emoji !== undefined) {
+      const validated = validateEmoji(emoji);
+      if (!validated) {
+        return reply.status(400).send({ error: 'validation_error', message: 'Invalid emoji.' });
+      }
+      update.emoji = validated;
+    }
+    if (color !== undefined) {
+      const validated = validateColor(color);
+      if (!validated) {
+        return reply.status(400).send({ error: 'validation_error', message: 'Invalid color. Must be a 3-, 6-, or 8-digit hex color.' });
+      }
+      update.color = validated;
+    }
+    if (Object.keys(update).length > 0) {
+      await Organization.updateOne({ _id: req.orgId }, { $set: update });
     }
     return reply.send({ updated: true });
   });
@@ -222,11 +261,75 @@ async function organizationRoutes(app) {
 
   app.get('/:id/members', { preHandler: [app.authenticate, requireOrgMember] }, async (req, reply) => {
     const members = await OrgMember.find({ orgId: req.orgId }).lean();
+    const ids = members.map((m) => m.accountId);
+    const accounts = ids.length > 0
+      ? await Account.find({ _id: { $in: ids } }, { id: 1, username: 1 }).lean()
+      : [];
+    const nameById = new Map(accounts.map((a) => [a.id || a._id, a.username || null]));
     return reply.send(members.map(m => ({
       accountId: m.accountId,
+      username: nameById.get(m.accountId) || null,
       role: m.role,
       createdAt: m.createdAt,
     })));
+  });
+
+  // Who can read the organisation key a naming envelope is addressed to. The
+  // envelope itself is never returned; this is public-key material only, the
+  // same exposure as `GET /workspaces/:id/public-keys`. Any member may read it
+  // so a key holder can wrap the org key for a member who lacks one.
+  app.get('/:id/public-keys', { preHandler: [app.authenticate, requireOrgMember] }, async (req, reply) => {
+    const members = await OrgMember.find({ orgId: req.orgId }).lean();
+    const ids = members.map((m) => m.accountId);
+    const accounts = ids.length > 0
+      ? await Account.find({ _id: { $in: ids } }, { id: 1, username: 1, kemPublicKey: 1 }).lean()
+      : [];
+    const envelopes = await OrgKey.find({ orgId: req.orgId }).lean();
+    const held = new Set(envelopes.map((e) => e.userId));
+    const byId = new Map(accounts.map((a) => [a.id || a._id, a]));
+    return reply.send({
+      orgId: req.orgId,
+      members: members.map((m) => {
+        const a = byId.get(m.accountId);
+        return {
+          userId: m.accountId,
+          username: a?.username || null,
+          role: m.role,
+          kemPublicKey: a?.kemPublicKey || null,
+          hasEnvelope: held.has(m.accountId),
+        };
+      }),
+    });
+  });
+
+  // Add-only org-key envelopes: a key holder (owner/admin) wraps the org key
+  // for members who do not have one yet. Existing envelopes are never
+  // overwritten, so nobody can rotate (split) the key this way.
+  app.post('/:id/keys', { preHandler: [app.authenticate, requireOrgAdmin] }, async (req, reply) => {
+    const { recipients } = req.body || {};
+    if (!Array.isArray(recipients) || recipients.length === 0) {
+      return reply.status(400).send({ error: 'validation_error', message: 'recipients must be a non-empty array.' });
+    }
+    const members = await OrgMember.find({ orgId: req.orgId }).lean();
+    const memberIds = new Set(members.map((m) => m.accountId));
+    for (const r of recipients) {
+      if (!r || typeof r.userId !== 'string' || !memberIds.has(r.userId)) {
+        return reply.status(404).send({ error: 'not_found', message: 'Target is not an organization member.' });
+      }
+      if (typeof r.wrappedKey !== 'string' || !r.wrappedKey.trim()) {
+        return reply.status(400).send({ error: 'validation_error', message: 'Each recipient needs userId and wrappedKey.' });
+      }
+    }
+    const existing = await OrgKey.find({ orgId: req.orgId }).lean();
+    const has = new Set(existing.map((e) => e.userId));
+    let stored = 0;
+    for (const r of recipients) {
+      if (has.has(r.userId)) continue;
+      await OrgKey.create({ orgId: req.orgId, userId: r.userId, wrappedKey: r.wrappedKey });
+      has.add(r.userId);
+      stored++;
+    }
+    return reply.status(201).send({ provisioned: true, stored, existing: stored < recipients.length });
   });
 
   app.post('/:id/members', { preHandler: [app.authenticate, requireOrgAdmin] }, async (req, reply) => {

@@ -53,10 +53,11 @@ async function accountRoutes(app) {
     const orgIds = memberships.map(m => m.orgId);
     let organizations = [];
     if (orgIds.length > 0) {
-      const [orgs, orgSubs, allWorkspaces] = await Promise.all([
+      const [orgs, orgSubs, allWorkspaces, allOrgMembers] = await Promise.all([
         Organization.find({ _id: { $in: orgIds } }).lean(),
         OrgSubscription.find({ orgId: { $in: orgIds } }).lean(),
         Workspace.find({ orgId: { $in: orgIds } }).lean(),
+        OrgMember.find({ orgId: { $in: orgIds } }).lean(),
       ]);
 
       organizations = orgs.map(org => {
@@ -67,8 +68,12 @@ async function accountRoutes(app) {
         return {
           id: org.id,
           name: org.nameEncrypted,
+          nameEncrypted: org.nameEncrypted,
           slug: org.slug,
+          emoji: org.emoji || null,
+          color: org.color || null,
           role: membership.role,
+          memberCount: allOrgMembers.filter(m => m.orgId === org.id).length,
           subscription: orgSub ? {
             plan: orgSub.plan,
             status: orgSub.status,
