@@ -1,26 +1,21 @@
 'use strict';
 
 const crypto = require('crypto');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const archiver = require('archiver');
 
-const { Account, Subscription, Device, Organization, OrgMember, OrgSubscription, Workspace } = require('../models');
-const { deleteAccountData } = require('../repositories/account');
+const { Account, Subscription, Device, Organization, OrgMember, OrgSubscription, Workspace, WorkspaceMember } = require('../models');
 const mlkem = require('../lib/mlkem');
-const r2 = require('../services/r2');
-const { hashSessionId, hashRecoveryCode, hashVerificationToken } = require('../lib/crypto');
+const { hashRecoveryCode, hashVerificationToken } = require('../lib/crypto');
 const { isEnterpriseMode } = require('../lib/license');
 const { getQuotaBytes } = require('../lib/plans');
-const { sendAccountDeletedEmail, sendVerifyEmail, sendPasswordChangedEmail } = require('../email');
+const { sendVerifyEmail, sendPasswordChangedEmail, sendAccountDeletedEmail } = require('../email');
 const { DEVICE_ID_PATTERN } = require('../lib/patterns');
 const { audit } = require('../lib/audit');
+const { isAccountExportAllowed, policyForbidden } = require('../lib/policy');
+const { getPendingDeletion, buildDeletionPlan, requestAccountDeletion, restoreAccount } = require('../lib/account-lifecycle');
 
 const USERNAME_REGEX = /^[a-zA-Z0-9_-]{3,32}$/;
 
 const ACCOUNT_DELETE_BODY_LIMIT_BYTES = parseInt(process.env.ACCOUNT_DELETE_BODY_LIMIT_BYTES ?? '8192', 10);
-const EXPORT_URL_TTL = parseInt(process.env.EXPORT_URL_TTL_SECONDS ?? '604800', 10);
 
 async function accountRoutes(app) {
   await app.register(require('../middleware/auth'));
@@ -231,7 +226,7 @@ async function accountRoutes(app) {
       },
     },
   }, async (req, reply) => {
-    const { password } = req.body ?? {};
+    const { password, workspaceActions } = req.body ?? {};
 
     if (!password) {
       return reply.status(400).send({
@@ -262,39 +257,113 @@ async function accountRoutes(app) {
       });
     }
 
-    // Fire-and-forget (matches sendWelcomeEmail convention): sendWithAlias resolves the
-    // recipient from the account before deletion and swallows its own errors, so the
-    // deletion below must not be gated on the (untimed) Resend HTTP call.
-    sendAccountDeletedEmail(app, account.id);
+    if (await getPendingDeletion(req.userId)) {
+      return reply.status(409).send({
+        error: 'account_pending_deletion',
+        message: 'A deletion request is already pending for this account.',
+      });
+    }
 
-    const accountIdHash = hashSessionId(req.userId);
+    const validation = await buildDeletionPlan(req.userId, workspaceActions);
+    if (validation.error) {
+      return reply.status(400).send({
+        error: validation.error,
+        message: 'Every workspace you own needs exactly one valid delete or transfer action.',
+        ...(validation.workspaceId ? { workspaceId: validation.workspaceId } : {}),
+      });
+    }
 
-    const { purgedWorkspaceIds } = await deleteAccountData({ userId: req.userId, accountIdHash });
+    const requested = await requestAccountDeletion(req.userId, validation.plan);
+    if (!requested) {
+      return reply.status(409).send({
+        error: 'account_pending_deletion',
+        message: 'A deletion request is already pending for this account.',
+      });
+    }
 
-    setImmediate(() => {
-      (async () => {
-        try {
-          // yjs snapshots are namespaced by workspace, not account, so the workspace
-          // ids captured before the cascade are the only way to find them. yjs-gc
-          // enumerates workspaces from the DB and asset-gc only looks under /assets/,
-          // so nothing else can reclaim these.
-          const prefixes = [`${req.userId}/`, ...purgedWorkspaceIds.map((id) => `yjs/${id}/`)];
-          const keys = [...new Set((await Promise.all(prefixes.map((p) => r2.listKeys(p)))).flat())];
-          const CONCURRENT = 8;
-          for (let i = 0; i < keys.length; i += CONCURRENT) {
-            await Promise.allSettled(keys.slice(i, i + CONCURRENT).map((key) => r2.del(key)));
-          }
-          app.log.info(
-            { userId: req.userId, deletedKeys: keys.length, workspaces: purgedWorkspaceIds.length },
-            'R2 cleanup complete'
-          );
-        } catch (err) {
-          app.log.error({ err, userId: req.userId }, 'R2 cleanup failed');
-        }
-      })();
+    audit(req, 'account_deletion_requested', {});
+    // Nothing is deleted yet: the purge worker applies the plan after the
+    // retention window, and this token is the only way back before then, so
+    // the confirmation email carries both the date and the token.
+    sendAccountDeletedEmail(app, req.userId, {
+      purgeAfter: requested.purgeAfter.toISOString(),
+      restoreToken: requested.restoreToken,
+    }).catch((err) => {
+      app.log.warn({ err, userId: req.userId }, 'Failed to send account deletion email');
     });
+    return reply.send({
+      pendingDeletion: true,
+      purgeAfter: requested.purgeAfter.toISOString(),
+      restoreToken: requested.restoreToken,
+    });
+  });
 
-    return reply.send({ deleted: true, message: 'Beaver Account and all data deleted.' });
+  // Public: the restore token is the credential. Rate limited like a login.
+  app.post('/restore', {
+    config: {
+      security: { public: true, allowedContentTypes: ['application/json'] },
+      rateLimit: {
+        max: parseInt(process.env.ACCOUNT_RESTORE_RATE_LIMIT_PER_MINUTE ?? '10', 10),
+        timeWindow: '1 minute',
+      },
+    },
+  }, async (req, reply) => {
+    const { token } = req.body ?? {};
+    if (typeof token !== 'string' || token.length < 16) {
+      return reply.status(400).send({ error: 'validation_error', message: 'A restore token is required.' });
+    }
+    const result = await restoreAccount(token);
+    if (result.status === 'expired') {
+      return reply.status(400).send({ error: 'restore_expired', message: 'This restore token has expired.' });
+    }
+    if (result.status !== 'restored') {
+      return reply.status(401).send({ error: 'invalid_restore_token', message: 'Invalid restore token.' });
+    }
+    return reply.send({ restored: true });
+  });
+
+  // What the client needs to build the deletion plan: each owned workspace
+  // with enough counts to choose delete vs transfer, and the pending window.
+  app.get('/deletion-preview', {
+    ...protect,
+    config: {
+      rateLimit: {
+        max: parseInt(process.env.ACCOUNT_READ_RATE_LIMIT_PER_MINUTE ?? '30', 10),
+        timeWindow: '1 minute',
+      },
+    },
+  }, async (req, reply) => {
+    const workspaces = await Workspace.find({ ownerId: req.userId }).lean();
+    const workspaceIds = workspaces.map((ws) => ws.id);
+    const members = workspaceIds.length
+      ? await WorkspaceMember.find({ workspaceId: { $in: workspaceIds } }).lean()
+      : [];
+    const candidateIds = [...new Set(members.map((m) => m.accountId).filter((id) => id !== req.userId))];
+    const candidateAccounts = candidateIds.length
+      ? await Account.find({ _id: { $in: candidateIds } }, { id: 1, username: 1 }).lean()
+      : [];
+    const usernameById = new Map(candidateAccounts.map((a) => [a.id, a.username ?? null]));
+    const pending = await getPendingDeletion(req.userId);
+    return reply.send({
+      workspaces: workspaces.map((ws) => {
+        const rows = members.filter((m) => m.workspaceId === ws.id);
+        return {
+          id: ws.id,
+          nameEncrypted: ws.nameEncrypted,
+          memberCount: rows.length,
+          ownerCount: rows.filter((m) => m.role === 'owner').length,
+          // Transfer candidates: every other member, with the role they hold
+          // today. The purge promotes the chosen one to owner.
+          members: rows
+            .filter((m) => m.accountId !== req.userId)
+            .map((m) => ({ id: m.accountId, username: usernameById.get(m.accountId) ?? null, role: m.role })),
+        };
+      }),
+      pendingDeletion: Boolean(pending),
+      purgeAfter: pending
+        ? new Date(pending.purgeAfter ?? pending.purge_after).toISOString()
+        : null,
+    });
   });
 
   // 02.2: single high-entropy recovery code, HMAC-hashed, regenerate-invalidates-old
@@ -542,67 +611,74 @@ async function accountRoutes(app) {
       },
     },
   }, async (req, reply) => {
-    const keys = await r2.listKeys(`${req.userId}/`);
-    const exportKeys = keys.filter((k) => !k.startsWith(`${req.userId}/export-`));
-
-    const MAX_EXPORT_OBJECTS = parseInt(process.env.EXPORT_MAX_OBJECTS ?? '10000', 10);
-    if (exportKeys.length > MAX_EXPORT_OBJECTS) {
-      return reply.status(413).send({
-        error: 'export_too_large',
-        message: 'Your account contains too many objects for a single export. Contact support for a chunked export.',
-        objectCount: exportKeys.length,
-        maxObjects: MAX_EXPORT_OBJECTS,
-      });
+    if (!(await isAccountExportAllowed(req.userId))) {
+      return policyForbidden(reply, 'Account export is disabled by organization policy.');
     }
 
-    const exportId = crypto.randomUUID();
-    const ek = r2.exportKey(req.userId, exportId);
-    const tmpPath = path.join(os.tmpdir(), `beaver-export-${exportId}.zip`);
-    let sizeBytes;
-    try {
-      await new Promise((resolve, reject) => {
-        const output = fs.createWriteStream(tmpPath);
-        const archive = typeof archiver === 'function' ? archiver('zip', { zlib: { level: 0 } }) : new archiver.ZipArchive({ zlib: { level: 0 } });
-        output.on('close', resolve);
-        output.on('error', reject);
-        archive.on('error', reject);
-        archive.pipe(output);
-
-        (async () => {
-          try {
-            const CONCURRENT = 8;
-            for (let i = 0; i < exportKeys.length; i += CONCURRENT) {
-              const chunk = exportKeys.slice(i, i + CONCURRENT);
-              const datas = await Promise.all(chunk.map((key) => r2.get(key).catch(() => null)));
-              for (let j = 0; j < chunk.length; j++) {
-                if (datas[j]) {
-                  archive.append(datas[j], { name: chunk[j].slice(req.userId.length + 1) });
-                }
-              }
-            }
-          } catch (err) {
-            archive.emit('error', err);
-            return;
-          }
-          archive.finalize();
-        })().catch((err) => archive.emit('error', err));
-      });
-
-      const stat = await fs.promises.stat(tmpPath);
-      sizeBytes = stat.size;
-      await r2.put(ek, fs.createReadStream(tmpPath), 'application/zip');
-    } finally {
-      await fs.promises.unlink(tmpPath).catch(() => {});
+    // A metadata manifest, not a data archive: only the caller's own profile,
+    // memberships and subscription. No other member's email, key envelope,
+    // commit or token ever enters this payload.
+    const [account, subscription, orgMemberships, workspaceMemberships] = await Promise.all([
+      Account.findById(req.userId, { id: 1, username: 1, emailSealed: 1, createdAt: 1 }).lean(),
+      Subscription.findOne({ accountId: req.userId }, { plan: 1, status: 1 }).lean(),
+      OrgMember.find({ accountId: req.userId }).lean(),
+      WorkspaceMember.find({ accountId: req.userId }).lean(),
+    ]);
+    if (!account) {
+      return reply.status(404).send({ error: 'not_found', message: 'Beaver Account not found.' });
     }
 
-    const url = await r2.presignGet(ek, EXPORT_URL_TTL);
+    const orgIds = orgMemberships.map((m) => m.orgId);
+    const workspaceIds = workspaceMemberships.map((m) => m.workspaceId);
+    const [organizations, orgSubscriptions, workspaces] = await Promise.all([
+      orgIds.length ? Organization.find({ _id: { $in: orgIds } }).lean() : [],
+      orgIds.length ? OrgSubscription.find({ orgId: { $in: orgIds } }).lean() : [],
+      workspaceIds.length ? Workspace.find({ _id: { $in: workspaceIds } }).lean() : [],
+    ]);
+    const orgById = new Map(organizations.map((org) => [org.id, org]));
+    const workspaceById = new Map(workspaces.map((ws) => [ws.id, ws]));
+
+    let email = null;
+    if (account.emailSealed) {
+      try {
+        email = await mlkem.decryptMetadata(account.emailSealed);
+      } catch (err) {
+        app.log.warn({ err, userId: req.userId }, 'Failed to decrypt account email');
+      }
+    }
 
     return reply.send({
-      url,
-      expiresInSeconds: EXPORT_URL_TTL,
-      objectCount: exportKeys.length,
-      sizeBytes,
-      note: 'This export URL will expire; download the archive before then. The archive itself is not deleted automatically and stays in storage until your account is deleted.',
+      profile: {
+        id: account.id,
+        username: account.username ?? null,
+        email,
+        createdAt: account.createdAt,
+        avatarPath: `/accounts/${account.id}/image`,
+      },
+      organizations: orgMemberships
+        .filter((m) => orgById.has(m.orgId))
+        .map((m) => ({
+          id: m.orgId,
+          nameEncrypted: orgById.get(m.orgId).nameEncrypted,
+          role: m.role,
+          plan: orgSubscriptions.find((sub) => sub.orgId === m.orgId)?.plan ?? 'free',
+        })),
+      workspaces: workspaceMemberships
+        .filter((m) => workspaceById.has(m.workspaceId))
+        .map((m) => {
+          const ws = workspaceById.get(m.workspaceId);
+          return {
+            id: ws.id,
+            nameEncrypted: ws.nameEncrypted,
+            role: m.role,
+            orgId: ws.orgId ?? null,
+            isDefault: Boolean(ws.isDefault),
+          };
+        }),
+      subscription: subscription
+        ? { plan: subscription.plan, status: subscription.status }
+        : null,
+      generatedAt: new Date().toISOString(),
     });
   });
 }

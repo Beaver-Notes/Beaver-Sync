@@ -1,6 +1,8 @@
 'use strict';
 
 const { legacyAuthEnabled } = require('../lib/auth-policy');
+const { revokeExpiredTemporaryMembershipsForAccount, revokeExpiredTemporaryMemberships } = require('../lib/org-membership');
+const { isAccountPendingDeletion, pendingDeletionError } = require('../lib/account-lifecycle');
 
 const fs  = require('fs');
 const crypto = require('crypto');
@@ -9,6 +11,18 @@ const fp  = require('fastify-plugin');
 const { Session, RefreshToken } = require('../models');
 const { getDb } = require('../db');
 const { hashSessionId } = require('../lib/crypto');
+const {
+  accountRequiresSso,
+  isSsoBootstrapRoute,
+  ssoRequired,
+} = require('../lib/policy');
+
+const AUTH_METHODS = new Set(['password', 'passkey', 'sso', 'legacy', 'unknown']);
+
+function normalizeAuthMethod(value) {
+  if (value === undefined || value === null || value === '') return 'legacy';
+  return AUTH_METHODS.has(value) ? value : 'unknown';
+}
 
 const SESSION_TTL_HOURS = parseInt(process.env.SESSION_TTL_HOURS ?? '24', 10);
 const SESSION_MAX_AGE_DAYS = parseInt(process.env.SESSION_MAX_AGE_DAYS ?? '30', 10);
@@ -41,7 +55,18 @@ if (legacyAuthEnabled()) {
 
 const { getIpSubnet } = require('../lib/audit');
 
-async function createSession(userId, req, workspaceId = null) {
+// Backward-compatible: the third argument is either workspaceId (legacy
+// positional form) or an options object { workspaceId, authMethod }. Callers
+// that omit authMethod get the safe 'legacy' provenance (non-SSO).
+async function createSession(userId, req, workspaceId = null, options = {}) {
+  if (workspaceId && typeof workspaceId === 'object') {
+    options = workspaceId;
+    workspaceId = options.workspaceId ?? null;
+  }
+  const authMethod = normalizeAuthMethod(options?.authMethod ?? options?.auth_method);
+  // Every session-creating path (password, passkey, SSO, MFA, refresh) funnels
+  // through here, so a pending deletion blocks all of them in one place.
+  if (await isAccountPendingDeletion(userId)) throw pendingDeletionError();
   const rawId = crypto.randomBytes(32).toString('base64url');
   const sessionIdHash = hashSessionId(rawId);
   const now = new Date();
@@ -51,6 +76,7 @@ async function createSession(userId, req, workspaceId = null) {
     idHash: sessionIdHash,
     accountId: userId,
     workspaceId: workspaceId ?? null,
+    authMethod,
     deviceLabel: String(req?.headers?.['x-device-label'] ?? 'Unknown Device').slice(0, 128),
     deviceId: req?.headers?.['x-device-id'] || null,
     ipSubnet: getIpSubnet(req),
@@ -87,7 +113,12 @@ async function validateSession(rawId) {
     await session.save();
   }
 
-  return { userId: session.accountId, deviceId: session.deviceId || null };
+  return {
+    userId: session.accountId,
+    deviceId: session.deviceId || null,
+    authMethod: normalizeAuthMethod(session.authMethod),
+    workspaceId: session.workspaceId ?? null,
+  };
 }
 
 function signToken(userId) {
@@ -107,6 +138,16 @@ function verifyToken(token) {
     algorithms: ['RS256'],
     issuer: 'beaver-sync',
   });
+}
+
+
+let lastGlobalSweepAt = 0;
+async function revokeTemporaryExpiryFor(accountId) {
+  await revokeExpiredTemporaryMembershipsForAccount(accountId);
+  if (Date.now() - lastGlobalSweepAt > 60 * 1000) {
+    lastGlobalSweepAt = Date.now();
+    await revokeExpiredTemporaryMemberships();
+  }
 }
 
 async function authPlugin(app) {
@@ -133,11 +174,23 @@ async function authPlugin(app) {
       });
     }
 
+    req.ssoBootstrapRoute = isSsoBootstrapRoute(req.url, req.method);
     const sessionResult = await validateSession(rawId);
     if (sessionResult) {
       req.userId = sessionResult.userId;
       req.sessionDeviceId = sessionResult.deviceId;
+      req.authMethod = sessionResult.authMethod;
+      req.sessionWorkspaceId = sessionResult.workspaceId ?? null;
       req.authResult = 'authenticated';
+      try { await revokeTemporaryExpiryFor(req.userId); } catch {}
+      if (
+        req.authMethod !== 'sso'
+        && !req.ssoBootstrapRoute
+        && await accountRequiresSso(req.userId)
+      ) {
+        app.recordSecurityEvent?.(req, 'sso_required_blocked', { authMethod: req.authMethod });
+        return ssoRequired(reply);
+      }
       return;
     }
 
@@ -153,7 +206,14 @@ async function authPlugin(app) {
         }
         req.userId = payload.sub;
         req.sessionDeviceId = null;
+        req.authMethod = 'legacy';
+        req.sessionWorkspaceId = null;
         req.authResult = 'authenticated';
+        try { await revokeTemporaryExpiryFor(req.userId); } catch {}
+        if (!req.ssoBootstrapRoute && await accountRequiresSso(req.userId)) {
+          app.recordSecurityEvent?.(req, 'sso_required_blocked', { authMethod: 'legacy' });
+          return ssoRequired(reply);
+        }
         return;
       } catch (err) {
         const isExpired = err.name === 'TokenExpiredError';
@@ -180,7 +240,14 @@ async function authPlugin(app) {
 // the value leaked, so the whole family is dropped instead of being re-issued.
 const REFRESH_TTL_DAYS = parseInt(process.env.REFRESH_TOKEN_TTL_DAYS ?? '30', 10);
 
-async function createRefreshToken(accountId, rawSessionId, req, familyHash = null) {
+async function createRefreshToken(accountId, rawSessionId, req, familyHash = null, options = {}) {
+  if (familyHash && typeof familyHash === 'object') {
+    options = familyHash;
+    familyHash = options.familyHash ?? null;
+  }
+  const authMethod = normalizeAuthMethod(options?.authMethod ?? options?.auth_method);
+  const workspaceId = options?.workspaceId ?? null;
+  if (await isAccountPendingDeletion(accountId)) throw pendingDeletionError();
   const raw = crypto.randomBytes(32).toString('base64url');
   const now = new Date();
 
@@ -190,6 +257,8 @@ async function createRefreshToken(accountId, rawSessionId, req, familyHash = nul
     // The family link is carried forward through every rotation, so a replay of
     // any generation can still find (and burn) the whole set.
     sessionIdHash: familyHash ?? (rawSessionId ? hashSessionId(rawSessionId) : null),
+    authMethod,
+    workspaceId,
     deviceLabel: String(req?.headers?.['x-device-label'] ?? 'Unknown Device').slice(0, 128),
     deviceId: req?.headers?.['x-device-id'] || null,
     expiresAt: new Date(now.getTime() + REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000),
@@ -228,6 +297,7 @@ async function rotateRefreshToken(raw, req) {
   if (!raw || typeof raw !== 'string' || raw.length < 32) return null;
   const stored = await RefreshToken.findOne({ idHash: hashSessionId(raw) });
   if (!stored) return null;
+  if (await isAccountPendingDeletion(stored.accountId)) throw pendingDeletionError();
 
   if (stored.revoked) {
     // Replay of a rotated or revoked token: treat it as leaked and burn the set.
@@ -249,18 +319,31 @@ async function rotateRefreshToken(raw, req) {
     }
   }
 
-  const next = await createRefreshToken(stored.accountId, null, req, stored.sessionIdHash ?? null);
+  const authMethod = normalizeAuthMethod(stored.authMethod);
+  const workspaceId = stored.workspaceId ?? null;
+  // A policy enabled after the token was minted must stop silent re-login too;
+  // checking before rotation leaves the denied token unconsumed for the client
+  // to discard/replace with an SSO sign-in.
+  if (authMethod !== 'sso' && await accountRequiresSso(stored.accountId)) {
+    return { ssoRequired: true, accountId: stored.accountId };
+  }
+
+  const next = await createRefreshToken(stored.accountId, null, req, stored.sessionIdHash ?? null, {
+    authMethod,
+    workspaceId,
+  });
   stored.revoked = true;
   stored.rotatedTo = hashSessionId(next);
   stored.lastUsedAt = new Date();
   await stored.save();
 
-  return { accountId: stored.accountId, refreshToken: next };
+  return { accountId: stored.accountId, refreshToken: next, authMethod, workspaceId };
 }
 
 module.exports = fp(authPlugin);
 module.exports.createSession = createSession;
 module.exports.validateSession = validateSession;
+module.exports.normalizeAuthMethod = normalizeAuthMethod;
 module.exports.createRefreshToken = createRefreshToken;
 module.exports.rotateRefreshToken = rotateRefreshToken;
 module.exports.revokeRefreshTokensForSession = revokeRefreshTokensForSession;

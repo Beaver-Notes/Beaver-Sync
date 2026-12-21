@@ -8,6 +8,12 @@ const { audit } = require('../lib/audit');
 const { registerLegacyPasswordRoutes } = require('./auth-password');
 const { registerSessionRoutes } = require('./auth-sessions');
 const { query } = require('../db');
+const {
+  accountRequiresSso,
+  enforceSsoForNote,
+  enforceSsoForWorkspace,
+  ssoRequired,
+} = require('../lib/policy');
 
 const AUTH_BODY_LIMIT_BYTES = parseInt(process.env.AUTH_BODY_LIMIT_BYTES ?? '16384', 10);
 
@@ -186,6 +192,9 @@ async function authRoutes(app) {
         });
       }
 
+      if (result.authMethod !== 'sso' && !await enforceSsoForWorkspace(result, reply, workspaceId)) {
+        return;
+      }
       const resolved = await resolveAuthRole(result.userId, workspaceId, noteId);
       if (resolved.error) {
         return reply.status(resolved.error.status).send(resolved.error.payload);
@@ -201,11 +210,19 @@ async function authRoutes(app) {
         });
       }
 
+      if (result.authMethod !== 'sso' && !await enforceSsoForNote(result, reply, noteId)) {
+        return;
+      }
       const resolved = await resolveAuthRole(result.userId, undefined, noteId);
       if (resolved.error) {
         return reply.status(resolved.error.status).send(resolved.error.payload);
       }
       return reply.send({ userId: result.userId, role: resolved.role, deviceId: result.deviceId });
+    }
+
+    if (result.authMethod !== 'sso' && await accountRequiresSso(result.userId)) {
+      app.recordSecurityEvent(req, 'sso_required_blocked', { userId: result.userId, route: 'verify-session' });
+      return ssoRequired(reply);
     }
 
     return reply.send({ userId: result.userId, deviceId: result.deviceId });
@@ -337,15 +354,20 @@ async function authRoutes(app) {
       return reply.status(401).send({ error: 'invalid_recovery_code', message: 'Invalid email or recovery code.' });
     }
 
+    if (await accountRequiresSso(account.id)) {
+      app.recordSecurityEvent(req, 'recovery_sso_required', { userId: account.id });
+      return ssoRequired(reply);
+    }
+
     // consumed-on-use: invalidate immediately before issuing session
     await Account.updateOne({ _id: account.id }, { recoveryCodeHash: null, recoveryCodeGeneratedAt: null });
 
-    const rawId = await createSession(account.id, req);
+    const rawId = await createSession(account.id, req, null, { authMethod: 'password' });
     req.userId = account.id;
     audit(req, 'account_recovered', {});
     setSessionCookieIfAvailable(app, reply, rawId);
     const { createRefreshToken } = require('../middleware/auth');
-    const refreshToken = await createRefreshToken(account.id, rawId, req);
+    const refreshToken = await createRefreshToken(account.id, rawId, req, null, { authMethod: 'password' });
     return reply.send({ token: rawId, sessionToken: rawId, refreshToken, requiresPasskeyEnroll: true, user: { id: account.id, emailHash: account.emailHmac, kdfSalt: account.kdfSalt, kemPublicKey: account.kemPublicKey || null }, message: 'Account recovered. Please enroll a new passkey. This restores ACCOUNT access only; E2E data needs vault passphrase.' });
   });
 

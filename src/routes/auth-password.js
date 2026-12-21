@@ -13,6 +13,8 @@ const { audit } = require('../lib/audit');
 const { isEnterpriseMode } = require('../lib/license');
 const { getQuotaBytes } = require('../lib/plans');
 const { legacyAuthEnabled } = require('../lib/auth-policy');
+const { accountRequiresSso, ssoRequired } = require('../lib/policy');
+const { isAccountPendingDeletion, pendingDeletionReply } = require('../lib/account-lifecycle');
 
 // Cost 10 (OWASP's floor) instead of 12: at 12 a single login burned ~1.3 s of
 // CPU on the 1-vCPU prod box, so a handful of concurrent sign-ins stalled every
@@ -126,7 +128,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
     }
     const { account, organization, workspace: defaultWorkspace } = created;
 
-    const token = await createSession(account.id, req);
+    const token = await createSession(account.id, req, null, { authMethod: 'password' });
 
     app.log.info({ userId: account.id }, 'New account registered');
     sendWelcomeEmail(app, account.id);
@@ -134,7 +136,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
     audit(req, 'register', {});
 
     setSessionCookieIfAvailable(app, reply, token);
-    const refreshToken = await createRefreshToken(account.id, token, req);
+    const refreshToken = await createRefreshToken(account.id, token, req, null, { authMethod: 'password' });
     const profileUsername = sanitizedUsername || null;
     return reply.status(201).send({
       token,
@@ -234,10 +236,19 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       if (upgraded) await Account.updateOne({ _id: account.id }, { passwordHash: upgraded });
     }
 
+    if (await isAccountPendingDeletion(account.id)) {
+      return pendingDeletionReply(reply);
+    }
+
     await Account.updateOne(
       { _id: account.id },
       { failedLoginAttempts: 0, lockedUntil: null }
     );
+
+    if (await accountRequiresSso(account.id)) {
+      app.recordSecurityEvent(req, 'login_sso_required', { userId: account.id });
+      return ssoRequired(reply);
+    }
 
     // 02.5: TOTP MFA branch — if TOTP enabled, return single-use ticket instead of session
     if (account.totpSecretSealed) {
@@ -254,7 +265,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       return reply.send({ mfaRequired: true, mfaChallenge: ticket, challenge: ticket });
     }
 
-    const token = await createSession(account.id, req);
+    const token = await createSession(account.id, req, null, { authMethod: 'password' });
     req.userId = account.id;
     audit(req, 'login', { method: 'password' });
 
@@ -275,7 +286,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
     setSessionCookieIfAvailable(app, reply, token);
     // Opaque refresh credential: the session expires, this lets the client come
     // back silently instead of telling the user to sign in again.
-    const refreshToken = await createRefreshToken(account.id, token, req);
+    const refreshToken = await createRefreshToken(account.id, token, req, null, { authMethod: 'password' });
     return reply.send({
       token,
       refreshToken,
@@ -322,6 +333,21 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
     const accountId = consumed.rows[0].account_id;
     const account = await Account.findById(accountId);
     if (!account) return reply.status(404).send({ error: 'not_found', message: 'Beaver Account not found.' });
+    if (await isAccountPendingDeletion(account.id)) {
+      return reply.status(403).send({
+        error: 'account_pending_deletion',
+        message: 'This account is pending deletion. Restore it before signing in again.',
+      });
+    }
+
+    if (await isAccountPendingDeletion(account.id)) {
+      return pendingDeletionReply(reply);
+    }
+
+    if (await accountRequiresSso(account.id)) {
+      app.recordSecurityEvent(req, 'login_mfa_sso_required', { userId: account.id });
+      return ssoRequired(reply);
+    }
 
     // recovery code path
     if (hasRecovery) {
@@ -345,7 +371,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       }
       // consumed-on-use per 02.2 semantics
       await Account.updateOne({ _id: account.id }, { recoveryCodeHash: null, recoveryCodeGeneratedAt: null });
-      const token = await createSession(account.id, req);
+      const token = await createSession(account.id, req, null, { authMethod: 'password' });
       req.userId = account.id;
       audit(req, 'login_mfa_recovery', {});
       let subscription = await Subscription.findOne({ accountId: account.id }, { plan: 1, status: 1, renewsAt: 1, storageUsedBytes: 1, storageQuotaBytes: 1 }).lean();
@@ -354,7 +380,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
         else { subscription.plan = 'enterprise'; subscription.storageQuotaBytes = getQuotaBytes('enterprise'); }
       }
       setSessionCookieIfAvailable(app, reply, token);
-      const refreshToken = await createRefreshToken(account.id, token, req);
+      const refreshToken = await createRefreshToken(account.id, token, req, null, { authMethod: 'password' });
       return reply.send({ token, refreshToken, user: { id: account.id, emailHash: account.emailHmac, kdfSalt: account.kdfSalt, kemPublicKey: account.kemPublicKey || null }, subscription: subscription ?? null });
     }
 
@@ -379,7 +405,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       return reply.status(401).send({ error: 'code_reused', message: 'Code has already been used. Wait for the next code.' });
     }
     await Account.updateOne({ _id: account.id }, { totpLastTimestep: timestep });
-    const token = await createSession(account.id, req);
+    const token = await createSession(account.id, req, null, { authMethod: 'password' });
     req.userId = account.id;
     audit(req, 'login_mfa_totp', {});
     let subscription = await Subscription.findOne({ accountId: account.id }, { plan: 1, status: 1, renewsAt: 1, storageUsedBytes: 1, storageQuotaBytes: 1 }).lean();
@@ -388,7 +414,7 @@ async function registerLegacyPasswordRoutes(app, authRateLimit) {
       else { subscription.plan = 'enterprise'; subscription.storageQuotaBytes = getQuotaBytes('enterprise'); }
     }
     setSessionCookieIfAvailable(app, reply, token);
-    const refreshToken = await createRefreshToken(account.id, token, req);
+    const refreshToken = await createRefreshToken(account.id, token, req, null, { authMethod: 'password' });
     return reply.send({ token, refreshToken, user: { id: account.id, emailHash: account.emailHmac, kdfSalt: account.kdfSalt, kemPublicKey: account.kemPublicKey || null }, subscription: subscription ?? null });
   });
 

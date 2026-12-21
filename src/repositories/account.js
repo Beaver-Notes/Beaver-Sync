@@ -13,18 +13,28 @@ async function findAccountByUsername(username) {
   return { account: matches[0], ambiguous: false };
 }
 
-async function deleteAccountData({ userId, accountIdHash }) {
+async function deleteAccountData({ userId, accountIdHash, client: outerClient = null }) {
   // Captured before the cascade removes the rows: the caller needs these ids to
   // purge the yjs/<workspaceId>/ objects, which no collector can find afterwards.
+  // Only workspaces this account owns: yjs objects are workspace-wide, so
+  // purging a workspace the account merely belonged to would erase everyone
+  // else's snapshots.
   let purgedWorkspaceIds = [];
-  await transaction(async (client) => {
-    const { rows: memberOf } = await client.query(
-      `SELECT DISTINCT workspace_id FROM workspace_members WHERE account_id = $1
-       UNION SELECT DISTINCT workspace_id FROM yjs_doc_updates WHERE workspace_id IN (
-         SELECT id FROM workspaces WHERE owner_id = $1)`,
+  const erase = async (client) => {
+    const { rows: ownedWorkspaces } = await client.query(
+      'SELECT id AS workspace_id FROM workspaces WHERE owner_id = $1',
       [userId]
     );
-    purgedWorkspaceIds = memberOf.map((r) => r.workspace_id).filter(Boolean);
+    purgedWorkspaceIds = ownedWorkspaces.map((r) => r.workspace_id).filter(Boolean);
+
+    // The leaver held envelopes for these workspaces; remaining members must
+    // rotate after the cascade drops those envelopes.
+    await client.query(
+      `UPDATE workspaces SET key_rotation_needed = TRUE
+        WHERE id IN (SELECT workspace_id FROM workspace_members WHERE account_id = $1)
+           OR id IN (SELECT workspace_id FROM workspace_keys WHERE user_id = $1)`,
+      [userId]
+    );
 
     await client.query(`DELETE FROM audit_logs WHERE account_id_hash = $1`, [accountIdHash]);
 
@@ -55,7 +65,9 @@ async function deleteAccountData({ userId, accountIdHash }) {
     }
 
     await client.query(`DELETE FROM accounts WHERE id = $1`, [userId]);
-  });
+  };
+  if (outerClient) await erase(outerClient);
+  else await transaction(erase);
   return { purgedWorkspaceIds };
 }
 

@@ -2,6 +2,7 @@
 
 const { Account, Session } = require('../models');
 const { audit } = require('../lib/audit');
+const { ssoRequired } = require('../lib/policy');
 
 async function registerSessionRoutes(app) {
   app.post('/logout', {
@@ -178,15 +179,34 @@ async function registerSessionRoutes(app) {
     // Lazy require: auth.js pulls in this module at load time, and
     // middleware/auth must not be dragged into that cycle.
     const { createSession, setSessionCookieIfAvailable, rotateRefreshToken } = require('../middleware/auth');
-    const rotated = await rotateRefreshToken(refreshToken, req);
+    const { pendingDeletionReply } = require('../lib/account-lifecycle');
+    let rotated;
+    try {
+      rotated = await rotateRefreshToken(refreshToken, req);
+    } catch (err) {
+      if (err?.code === 'account_pending_deletion') return pendingDeletionReply(reply);
+      throw err;
+    }
     if (!rotated) {
       return reply.status(401).send({
         error: 'invalid_refresh_token',
         message: 'Your session has expired. Please log in again.',
       });
     }
+    if (rotated.ssoRequired) {
+      app.recordSecurityEvent(req, 'refresh_sso_required', { userId: rotated.accountId });
+      return ssoRequired(reply);
+    }
 
-    const token = await createSession(rotated.accountId, req);
+    let token;
+    try {
+      token = await createSession(rotated.accountId, req, rotated.workspaceId ?? null, {
+        authMethod: rotated.authMethod,
+      });
+    } catch (err) {
+      if (err?.code === 'account_pending_deletion') return pendingDeletionReply(reply);
+      throw err;
+    }
     req.userId = rotated.accountId;
     setSessionCookieIfAvailable(app, reply, token);
     audit(req, 'session_refreshed', {});

@@ -15,6 +15,8 @@ const { createEmailHash } = require('../lib/crypto');
 const { validatePublicKey } = require('../lib/recipient-wrap');
 const { createSignupAccount } = require('../lib/account-workspace-lifecycle');
 const { isEnterpriseMode } = require('../lib/license');
+const { accountRequiresSso, ssoRequired } = require('../lib/policy');
+const { isAccountPendingDeletion, pendingDeletionReply } = require('../lib/account-lifecycle');
 
 async function isAuthenticatedAs(req, accountId) {
   let rawId = null;
@@ -185,6 +187,10 @@ async function passkeyRoutes(app) {
         message: 'An account with this email already exists. Please sign in to add a passkey.',
       });
     }
+    if (account && await accountRequiresSso(account.id)) {
+      app.recordSecurityEvent(req, 'passkey_register_sso_required', { userId: account.id });
+      return ssoRequired(reply);
+    }
 
     let verification;
     try {
@@ -263,8 +269,9 @@ async function passkeyRoutes(app) {
       });
     }
 
-    const token = await createSession(accountId, req);
-    const refreshToken = await createRefreshToken(accountId, token, req);
+    if (await isAccountPendingDeletion(accountId)) return pendingDeletionReply(reply);
+    const token = await createSession(accountId, req, null, { authMethod: 'passkey' });
+    const refreshToken = await createRefreshToken(accountId, token, req, null, { authMethod: 'passkey' });
     setSessionCookieIfAvailable(app, reply, token);
 
     return reply.status(201).send({
@@ -394,11 +401,16 @@ async function passkeyRoutes(app) {
       app.recordSecurityEvent(req, 'passkey_replay_attack', { emailHash, credentialId: credentialDoc.credentialId });
       return reply.status(401).send({ error: 'replay_detected', message: 'Authentication response replay detected.' });
     }
+    if (await accountRequiresSso(account.id)) {
+      app.recordSecurityEvent(req, 'passkey_login_sso_required', { userId: account.id });
+      return ssoRequired(reply);
+    }
 
     credentialDoc.signCount = newCounter;
     await credentialDoc.save();
 
-    const token = await createSession(account.id, req);
+    if (await isAccountPendingDeletion(account.id)) return pendingDeletionReply(reply);
+    const token = await createSession(account.id, req, null, { authMethod: 'passkey' });
 
     const subscription = await Subscription.findOne(
       { accountId: account.id },
@@ -406,7 +418,7 @@ async function passkeyRoutes(app) {
     ).lean();
 
     setSessionCookieIfAvailable(app, reply, token);
-    const refreshToken = await createRefreshToken(account.id, token, req);
+    const refreshToken = await createRefreshToken(account.id, token, req, null, { authMethod: 'passkey' });
     return reply.send({
       token,
       sessionToken: token,

@@ -2,7 +2,7 @@
 {{#> base}}
   {{#*inline "header-block"}}
     <img src="{{logoUrl}}" alt="Beaver Sync" width="64" height="64" style="border-radius: 14px;">
-    <h1>Account deleted</h1>
+    <h1>Account deletion scheduled</h1>
   {{/inline}}
 
   {{#*inline "footer-block"}}
@@ -10,9 +10,10 @@
     <div class="beaver-tag">We'll miss you.</div>
   {{/inline}}
 
-  <p>Your Beaver Sync account has been permanently deleted. All data on the server has been removed.</p>
-  <p>Your local notes on this device were not affected.</p>
+  <p>Your Beaver Sync account is scheduled for deletion on <strong>{{purgeAfter}}</strong>. Until then, your data is kept so you can change your mind.</p>
+  <p>If you want to restore it, use this one-time token before that date:</p>
   <div class="callout">
-    If this was a mistake, reach out to support within 30 days and we'll do our best to help.
+    <code>{{restoreToken}}</code>
   </div>
+  <p>After that date the account and its server data are permanently deleted. Your local notes on this device are not affected.</p>
 {{/base}}
