@@ -273,6 +273,7 @@ CREATE TABLE IF NOT EXISTS org_invites (
   token_hash       TEXT NOT NULL UNIQUE,
   role             TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member', 'admin', 'temporary_member')),
   duration_days    INTEGER,
+  invited_email_hmac TEXT,
   require_approval INTEGER NOT NULL DEFAULT 0,
   approved_by      TEXT,
   max_uses         INTEGER NOT NULL DEFAULT 0,
@@ -667,6 +668,7 @@ CREATE TABLE IF NOT EXISTS scope_policies (
 ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE org_members ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 ALTER TABLE org_invites ADD COLUMN IF NOT EXISTS duration_days INTEGER;
+ALTER TABLE org_invites ADD COLUMN IF NOT EXISTS invited_email_hmac TEXT;
 DO $$
 BEGIN
   IF EXISTS (

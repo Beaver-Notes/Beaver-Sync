@@ -310,6 +310,7 @@ END $$`);
     try { await query('ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE'); } catch {}
     try { await query('ALTER TABLE org_members ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ'); } catch {}
     try { await query('ALTER TABLE org_invites ADD COLUMN IF NOT EXISTS duration_days INTEGER'); } catch {}
+    try { await query('ALTER TABLE org_invites ADD COLUMN IF NOT EXISTS invited_email_hmac TEXT'); } catch {}
     try {
       await query(`DO $$
 BEGIN

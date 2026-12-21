@@ -355,7 +355,7 @@ const ALLOWED_COLUMNS = {
   org_subscriptions: new Set(['id', 'org_id', 'plan', 'status', 'seats', 'provider', 'renews_at',
     'stripe_customer_id', 'stripe_subscription_id', 'storage_quota_bytes', 'storage_used_bytes',
     'created_at']),
-  org_invites: new Set(['id', 'org_id', 'created_by', 'token_hash', 'role', 'duration_days', 'require_approval',
+  org_invites: new Set(['id', 'org_id', 'created_by', 'token_hash', 'role', 'duration_days', 'invited_email_hmac', 'require_approval',
     'approved_by', 'max_uses', 'used_count', 'expires_at', 'revoked', 'created_at']),
   asset_reservations: new Set(['id', 'account_id', 'workspace_id', 'asset_key', 'size_bytes', 'status', 'expires_at', 'created_at']),
 };

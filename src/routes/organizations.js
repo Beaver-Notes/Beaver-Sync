@@ -13,6 +13,7 @@ const { getAssignmentsForOrg } = require('../lib/org-admin-roles');
 const { ACTIVITY_ACTION_LIST, EVENT_BY_ACTION, serializeWorkspaceActivity } = require('../lib/workspace-activity');
 const { audit } = require('../lib/audit');
 const { orgInviteUrl } = require('../lib/invite-links');
+const { createEmailHash } = require('../lib/crypto');
 const { sendOrgInviteEmail } = require('../email');
 const {
   enforceSsoForOrg,
@@ -94,8 +95,10 @@ function parseTempExpiry(body, { required = false, now = Date.now() } = {}) {
   return { expiresAt: new Date(expiresMs), durationDays: Math.max(1, Math.ceil((expiresMs - now) / (24 * 60 * 60 * 1000))) };
 }
 
-// Optional invite email. It is only a delivery address: the invite stays a
-// shareable link, so it is neither bound to nor looked up against an account.
+// Optional invite email. When present it is both the delivery address and the
+// binding target: only its HMAC is stored, and the join path requires the
+// joining account's email HMAC to match. Without it the invite stays a
+// shareable link.
 function parseInviteEmail(value) {
   if (value === undefined || value === null || value === '') return { email: null };
   if (typeof value !== 'string') return { error: 'invalid_email' };
@@ -119,6 +122,7 @@ function serializeOrgInvite(invite, now = Date.now()) {
   const view = {
     id: invite.id,
     role: invite.role,
+    emailBound: Boolean(invite.invitedEmailHmac),
     requireApproval: Boolean(invite.requireApproval),
     maxUses: Number(invite.maxUses ?? 0),
     usedCount: Number(invite.usedCount ?? 0),
@@ -1018,10 +1022,11 @@ async function organizationRoutes(app) {
     let expiresAt = null;
     if (expiresIn) { const ms = parseInt(expiresIn, 10); if (Number.isFinite(ms) && ms > 0) expiresAt = new Date(Date.now() + ms).toISOString(); }
     // The invite stays a link/token: only its hash is stored, and GET returns
-    // safe metadata only. A supplied email is just a delivery target for that
-    // link, never a membership condition, so no account lookup happens here.
+    // safe metadata only. A supplied email binds the invite to that address by
+    // storing its HMAC (never the address); the join path enforces the match.
     const invite = await OrgInvite.create({
       orgId: req.orgId, createdBy: req.userId, tokenHash, role, durationDays,
+      invitedEmailHmac: parsedEmail.email ? createEmailHash(parsedEmail.email) : null,
       requireApproval: approvalRequired ? 1 : 0, maxUses, usedCount: 0, expiresAt,
     });
     // Creating an invite is an explicit admin re-entry decision: lift manual
@@ -1070,6 +1075,17 @@ async function organizationRoutes(app) {
     if (!invite) return reply.status(404).send({ error: 'invite_not_found' });
     if (invite.expiresAt && new Date(invite.expiresAt) < new Date()) return reply.status(410).send({ error: 'invite_expired' });
     if (invite.maxUses > 0 && invite.usedCount >= invite.maxUses) return reply.status(410).send({ error: 'invite_max_uses' });
+    // An invite created for an address is bound to it: the joining account's
+    // email HMAC must match exactly. Email-less invites stay shareable.
+    if (invite.invitedEmailHmac) {
+      const joining = await Account.findById(req.userId, { emailHmac: 1 }).lean();
+      if (!joining?.emailHmac || joining.emailHmac !== invite.invitedEmailHmac) {
+        return reply.status(403).send({
+          error: 'invite_email_mismatch',
+          message: 'This invite was sent to a different email address.',
+        });
+      }
+    }
     if (!await enforceSsoForOrg(req, reply, invite.orgId)) return;
     const existing = await OrgMember.findOne({ orgId: invite.orgId, accountId: req.userId }).lean();
     if (existing) return reply.status(409).send({ error: 'already_member' });
@@ -1080,7 +1096,6 @@ async function organizationRoutes(app) {
     if (policyValue(effectivePolicy, 'collaboration.allowPublicLinks') === false) {
       return policyForbidden(reply, 'Public invite links are disabled by policy.');
     }
-    const { Account } = require('../models');
     const joiner = await Account.findById(req.userId, { kemPublicKey: 1 }).lean();
     if (!joiner || !joiner.kemPublicKey) {
       return reply.status(403).send({ error: 'keypair_required', message: 'Set up end-to-end encryption before joining.' });

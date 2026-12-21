@@ -17,12 +17,18 @@ const NOW = () => new Date().toISOString();
 
 // Raw-SQL account by fixed id. Canonical from e2e-backend/e2e-security;
 // `username` is nullable TEXT UNIQUE, so always writing it is safe for suites
-// that used the narrower insert.
-async function seedAccount(id, kemPublicKey = null) {
+// that used the narrower insert. Pass { email } when a test needs the account's
+// email_hmac to match an email-bound invite.
+async function seedAccount(id, kemPublicKey = null, { email } = {}) {
   const { query } = require('../../src/db');
+  let emailHmac = `${id}-email`;
+  if (email) {
+    const { createEmailHash } = require('../../src/lib/crypto');
+    emailHmac = createEmailHash(email);
+  }
   await query(
     'INSERT INTO accounts (id, username, email_hmac, created_at, kem_public_key, email_verified) VALUES ($1, $2, $3, $4, $5, $6)',
-    [id, id, `${id}-email`, NOW(), kemPublicKey, true]
+    [id, id, emailHmac, NOW(), kemPublicKey, true]
   );
 }
 

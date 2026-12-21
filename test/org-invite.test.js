@@ -25,6 +25,7 @@ emailTemplates.sendOrgInviteEmail = (_app, to, data) => {
 
 const { buildApp } = require('../src/server');
 const { createSession } = require('../src/middleware/auth');
+const { createEmailHash } = require('../src/lib/crypto');
 
 const now = new Date().toISOString();
 const PUBKEY = 'alice-pub-1';
@@ -95,8 +96,9 @@ test('admin creates an invite that returns a raw token and grants membership on 
   const listedInvite = list.json().invites[0];
   assert.ok(listedInvite.id);
   assert.deepEqual(Object.keys(listedInvite).sort(), [
-    'createdAt', 'expiresAt', 'id', 'maxUses', 'requireApproval', 'role', 'status', 'usedCount',
+    'createdAt', 'emailBound', 'expiresAt', 'id', 'maxUses', 'requireApproval', 'role', 'status', 'usedCount',
   ]);
+  assert.equal(listedInvite.emailBound, false);
   assert.equal(listedInvite.role, 'member');
   assert.equal(listedInvite.status, 'active');
   for (const secret of [created.token, 'tokenHash', 'createdBy', 'approvedBy', 'inv-created-by']) {
@@ -155,6 +157,94 @@ test('a valid invite email is sent the link once; invalid is rejected; omitted s
   assert.ok(noEmail.json().token);
   assert.equal(noEmail.json().inviteUrl, `https://invite.test/join-org/${noEmail.json().token}`);
   assert.equal(sentInviteEmails.length, 0, 'omitting the address sends nothing');
+});
+
+test('an email-bound invite stores only the address HMAC and rejects another account', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const orgId = `org-bound-${suffix}`;
+  const boundEmail = 'bound-person@example.com';
+  const matchId = `inv-bound-match-${suffix}`;
+  const otherId = `inv-bound-other-${suffix}`;
+  await seedOrg(orgId, 'inv-owner');
+  await seedAccount(matchId, PUBKEY, { email: boundEmail });
+  await seedAccount(otherId, PUBKEY_2, { email: `other-${suffix}@example.com` });
+  await seedPaid(matchId);
+  await seedPaid(otherId);
+
+  const ownerSession = await createSession('inv-owner', { headers: {} });
+  const matchSession = await createSession(matchId, { headers: {} });
+  const otherSession = await createSession(otherId, { headers: {} });
+
+  const create = await inject(app, ownerSession, 'POST', `/organizations/${orgId}/invite`, {
+    role: 'member',
+    email: '  Bound-Person@Example.com ',
+    requireApproval: true,
+  });
+  assert.equal(create.statusCode, 201, create.body);
+  const created = create.json();
+  assert.equal(created.invite.emailBound, true);
+
+  const stored = (await query('SELECT invited_email_hmac FROM org_invites WHERE id=$1', [created.id])).rows[0];
+  assert.equal(stored.invited_email_hmac, createEmailHash(boundEmail));
+  assert.ok(!create.body.includes(boundEmail), 'the address is not echoed');
+  assert.ok(!create.body.includes(stored.invited_email_hmac), 'the HMAC is not echoed');
+
+  const list = await inject(app, ownerSession, 'GET', `/organizations/${orgId}/invite`);
+  assert.equal(list.statusCode, 200);
+  assert.equal(list.json().invites[0].emailBound, true);
+  assert.ok(!list.body.includes(stored.invited_email_hmac), 'the HMAC never leaves the server');
+
+  const denied = await inject(app, otherSession, 'POST', `/organizations/join/${created.token}`);
+  assert.equal(denied.statusCode, 403, denied.body);
+  assert.deepEqual(denied.json(), {
+    error: 'invite_email_mismatch',
+    message: 'This invite was sent to a different email address.',
+  });
+  assert.equal(
+    (await query('SELECT COUNT(*)::int AS c FROM org_join_requests WHERE invite_id=$1', [created.id])).rows[0].c,
+    0,
+    'a mismatched account creates no join request'
+  );
+  assert.equal(
+    (await query('SELECT COUNT(*)::int AS c FROM org_members WHERE org_id=$1 AND account_id=$2', [orgId, otherId])).rows[0].c,
+    0
+  );
+
+  // The matching account still goes through the normal approval flow.
+  const pending = await inject(app, matchSession, 'POST', `/organizations/join/${created.token}`);
+  assert.equal(pending.statusCode, 202, pending.body);
+  const approve = await inject(app, ownerSession, 'POST', `/organizations/${orgId}/invite/${created.token}/approve`);
+  assert.equal(approve.statusCode, 200);
+  const joined = await inject(app, matchSession, 'POST', `/organizations/join/${created.token}`);
+  assert.equal(joined.statusCode, 201, joined.body);
+  assert.deepEqual(joined.json(), { orgId, role: 'member' });
+});
+
+test('an email-less invite stays unbound and shareable', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const suffix = crypto.randomUUID().slice(0, 8);
+  const orgId = `org-unbound-${suffix}`;
+  const joinerId = `inv-unbound-${suffix}`;
+  await seedOrg(orgId, 'inv-owner');
+  await seedAccount(joinerId, PUBKEY);
+  await seedPaid(joinerId);
+
+  const ownerSession = await createSession('inv-owner', { headers: {} });
+  const joinerSession = await createSession(joinerId, { headers: {} });
+
+  const create = await inject(app, ownerSession, 'POST', `/organizations/${orgId}/invite`, { role: 'member' });
+  assert.equal(create.statusCode, 201, create.body);
+  const created = create.json();
+  assert.equal(created.invite.emailBound, false);
+  const stored = (await query('SELECT invited_email_hmac FROM org_invites WHERE id=$1', [created.id])).rows[0];
+  assert.equal(stored.invited_email_hmac, null);
+
+  const join = await inject(app, joinerSession, 'POST', `/organizations/join/${created.token}`);
+  assert.equal(join.statusCode, 201, join.body);
+  assert.deepEqual(join.json(), { orgId, role: 'member' });
 });
 
 test('a keyless user cannot join via invite and is rejected with 403 keypair_required', async (t) => {
