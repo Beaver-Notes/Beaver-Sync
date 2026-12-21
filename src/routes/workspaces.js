@@ -2,21 +2,32 @@
 
 const crypto = require('crypto');
 const r2 = require('../services/r2');
-const { Account, Workspace, WorkspaceMember, WorkspaceInvite, OrgMember, OrgSubscription, Subscription } = require('../models');
+const { Account, Workspace, WorkspaceMember, WorkspaceInvite, OrgMember, OrgSubscription, Subscription, AuditLog } = require('../models');
 const { createEmptyState } = require('../repositories/syncWorkspaceState');
 const { audit } = require('../lib/audit');
+const { ACTIVITY_ACTION_LIST, serializeWorkspaceActivity } = require('../lib/workspace-activity');
 const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 const { sendWorkspaceInviteEmail } = require('../email');
 const { isFreePlan, resolvePlanForAccount, getFlags } = require('../lib/plans');
 const { isEnterpriseMode } = require('../lib/license');
 const { resolveOrgSubscription } = require('../lib/plan-resolution');
 const { hashSessionId } = require('../lib/crypto');
+const { workspaceInviteUrl } = require('../lib/invite-links');
 const { findAccountByUsername } = require('../repositories/account');
-const { addRecipientsIfAbsent, listEnvelopes, orderEnvelopes, selectScalarEnvelope } = require('../repositories/workspaceKeys');
+const { addRecipientsIfAbsent, listEnvelopes, orderEnvelopes, selectScalarEnvelope, removeMemberKeyMaterial, rotateWorkspaceKey } = require('../repositories/workspaceKeys');
 const { wrapForRecipient, validatePublicKey } = require('../lib/recipient-wrap');
 const { emailVerificationFields } = require('../lib/email-verification');
-const { query } = require('../db/postgres');
+const { query, transaction } = require('../db/postgres');
 const { ensurePersonalWorkspace } = require('../lib/account-workspace-lifecycle');
+const { revokeExpiredTemporaryMemberships, isTemporaryExpired, isScimDeprovisioned } = require('../lib/org-membership');
+const { hasOrgPermission } = require('../middleware/org');
+const {
+  enforceSsoForWorkspace,
+  getEffectivePolicyForOrg,
+  getEffectivePolicyForWorkspace,
+  policyForbidden,
+  policyValue,
+} = require('../lib/policy');
 
 const {
   EMOJI_ALLOWLIST,
@@ -29,6 +40,12 @@ const DEFAULT_EMOJI = EMOJI_ALLOWLIST[0];
 const DEFAULT_COLOR = COLOR_SWATCHES[0];
 
 const BODY_LIMIT = parseInt(process.env.WORKSPACE_BODY_LIMIT_BYTES ?? '8192', 10);
+// A rotation carries one envelope per member device and an ML-KEM ciphertext is
+// ~2 KB, so the metadata-sized default would cap rotation at a few members.
+const ROTATION_BODY_LIMIT = parseInt(
+  process.env.WORKSPACE_ROTATION_BODY_LIMIT_BYTES ?? String(1024 * 1024),
+  10
+);
 
 async function getMembership(userId, workspaceId) {
   return WorkspaceMember.findOne({ workspaceId, accountId: userId }).lean();
@@ -83,10 +100,14 @@ async function workspaceRoutes(app) {
     ...rateLimit,
     ...protect,
   }, async (req, reply) => {
-    const { nameEncrypted, recipients, orgId, vaultWrappedKeys, emoji, color } = req.body ?? {};
+    const { nameEncrypted, recipients, orgId: requestedOrgId, vaultWrappedKeys, emoji, color } = req.body ?? {};
     if (!nameEncrypted || typeof nameEncrypted !== 'string' || nameEncrypted.length > 8192) {
       return reply.status(400).send({ error: 'validation_error', message: 'Encrypted workspace name is required.' });
     }
+    if (requestedOrgId !== undefined && requestedOrgId !== null && (typeof requestedOrgId !== 'string' || !requestedOrgId.trim())) {
+      return reply.status(400).send({ error: 'validation_error', message: 'Organization ID must be a non-empty string.' });
+    }
+    let orgId = typeof requestedOrgId === 'string' ? requestedOrgId.trim() : null;
     // Optional AEK-wrapped workspace key envelope; stored opaquely so members
     // can recover the key from their vault passphrase alone.
     let normalizedVaultWrappedKeys = null;
@@ -126,6 +147,20 @@ async function workspaceRoutes(app) {
       }
     }
 
+    // A single-organisation member does not need to resend orgId; the org is
+    // unambiguous. Multiple memberships require an explicit choice so a
+    // workspace is never silently created in the wrong billing org.
+    if (!orgId) {
+      const memberships = await OrgMember.find({ accountId: req.userId }).lean();
+      if (memberships.length > 1) {
+        return reply.status(400).send({
+          error: 'validation_error',
+          message: 'Organization ID is required when you belong to more than one organization.',
+        });
+      }
+      if (memberships.length === 1) orgId = memberships[0].orgId;
+    }
+
     if (!isEnterpriseMode()) {
       const sub = await Subscription.findOne({ accountId: req.userId }).lean();
       const orgSub = orgId ? await resolveOrgSubscription(orgId, req.userId) : null;
@@ -149,12 +184,26 @@ async function workspaceRoutes(app) {
       return reply.status(400).send({ error: 'validation_error', message: 'Organization ID is required.' });
     }
 
+    await revokeExpiredTemporaryMemberships(orgId);
     const membership = await OrgMember.findOne({ org_id: orgId, account_id: req.userId }).lean();
-    if (!membership) {
+    if (!membership || isTemporaryExpired(membership)) {
       return reply.status(403).send({ error: 'not_org_member' });
     }
 
-    const workspace = await Workspace.create({ nameEncrypted, ownerId: req.userId, orgId, vaultWrappedKeys: normalizedVaultWrappedKeys, emoji: validatedEmoji, color: validatedColor, createdAt: new Date() });
+    const creationPolicy = await getEffectivePolicyForOrg(orgId);
+    if (
+      policyValue(creationPolicy, 'workspace.limitCreationToOwners') === true
+      && !['owner', 'admin'].includes(membership.role)
+    ) {
+      return reply.status(403).send({
+        error: 'workspace_creation_forbidden',
+        message: 'Your organization restricts workspace creation to organization owners and admins.',
+      });
+    }
+
+    const existingOrgWorkspaces = await Workspace.countDocuments({ orgId });
+    const isDefault = existingOrgWorkspaces === 0;
+    const workspace = await Workspace.create({ nameEncrypted, ownerId: req.userId, orgId, isDefault, vaultWrappedKeys: normalizedVaultWrappedKeys, emoji: validatedEmoji, color: validatedColor, createdAt: new Date() });
     await WorkspaceMember.create({ workspaceId: workspace.id, accountId: req.userId, role: 'owner', createdAt: new Date() });
 
     // Store the owner's (and any supplied) per-device envelopes. Add-only like
@@ -167,7 +216,7 @@ async function workspaceRoutes(app) {
     app.log.info({ workspaceId: workspace.id, userId: req.userId }, 'Workspace created');
     audit(req, 'workspace_created', { workspaceId: workspace.id, emoji: validatedEmoji, color: validatedColor });
 
-    return reply.status(201).send({ id: workspace.id, nameEncrypted, role: 'owner', vaultWrappedKeys: normalizedVaultWrappedKeys, emoji: validatedEmoji, color: validatedColor, createdAt: workspace.createdAt });
+    return reply.status(201).send({ id: workspace.id, nameEncrypted, orgId, role: 'owner', isDefault, vaultWrappedKeys: normalizedVaultWrappedKeys, emoji: validatedEmoji, color: validatedColor, createdAt: workspace.createdAt });
   });
 
   // Every account needs somewhere to keep its notes, but the POST / handler
@@ -294,7 +343,7 @@ async function workspaceRoutes(app) {
     }
 
     const wsDocs = await Workspace
-      .find({ _id: { $in: workspaceIds } }, { _id: 1, nameEncrypted: 1, ownerId: 1, orgId: 1, emoji: 1, color: 1, storageUsedBytes: 1, vaultWrappedKeys: 1, createdAt: 1 })
+      .find({ _id: { $in: workspaceIds } }, { _id: 1, nameEncrypted: 1, ownerId: 1, orgId: 1, emoji: 1, color: 1, storageUsedBytes: 1, vaultWrappedKeys: 1, isDefault: 1, keyRotationNeeded: 1, createdAt: 1 })
       .lean();
 
     const { WorkspaceKey } = require('../models');
@@ -324,6 +373,10 @@ async function workspaceRoutes(app) {
         memberCount: memberCounts.get(ws.id) ?? 1,
         storageUsedBytes: ws.storageUsedBytes,
         vaultWrappedKeys: ws.vaultWrappedKeys ?? null,
+        isDefault: Boolean(ws.isDefault),
+        // A member was removed (or lost their envelopes): a key-holding client
+        // should rotate the workspace key and re-wrap it for the current members.
+        keyRotationNeeded: Boolean(ws.keyRotationNeeded),
         createdAt: ws.createdAt,
       });
     }
@@ -343,10 +396,19 @@ async function workspaceRoutes(app) {
     }
 
     const membership = await WorkspaceMember.findOne({ workspaceId, accountId: req.userId }).lean();
-    if (!membership) {
-      return reply.status(403).send({ error: 'not_workspace_member' });
+    let canManage = Boolean(membership && (membership.role === 'owner' || membership.role === 'admin'));
+    if (!canManage && workspace.orgId) {
+      await revokeExpiredTemporaryMemberships(workspace.orgId);
+      const orgMember = await OrgMember.findOne({ org_id: workspace.orgId, account_id: req.userId }).lean();
+      if (orgMember && !isTemporaryExpired(orgMember)
+        && await hasOrgPermission(workspace.orgId, req.userId, orgMember.role, 'workspaces.manage')) {
+        canManage = true;
+      }
     }
-    if (membership.role !== 'owner' && membership.role !== 'admin') {
+    if (!canManage) {
+      if (!membership) {
+        return reply.status(403).send({ error: 'not_workspace_member' });
+      }
       return reply.status(403).send({ error: 'insufficient_permissions', message: 'Only owners or admins can update workspaces.' });
     }
 
@@ -454,10 +516,15 @@ async function workspaceRoutes(app) {
     const inviterAcct = await Account.findById(req.userId, { emailVerified: 1 }).lean();
     const verification = emailVerificationFields(Boolean(inviterAcct?.emailVerified));
 
+    let actorMembership;
     try {
-      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'editor']));
+      actorMembership = await requireMember(app, req.userId, workspaceId);
     } catch (err) {
       return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+    const isWorkspaceAdmin = actorMembership.role === 'owner' || actorMembership.role === 'admin';
+    if (!isWorkspaceAdmin && actorMembership.role !== 'editor') {
+      return reply.status(403).send({ error: 'forbidden', message: 'Insufficient permissions.' });
     }
 
     const { username, email, role, ...body } = req.body ?? {};
@@ -465,10 +532,23 @@ async function workspaceRoutes(app) {
       return reply.status(400).send({ error: 'validation_error', message: 'Provide username or email of the user to invite.' });
     }
 
-    const inviteRole = role === 'viewer' ? 'viewer' : role === 'guest' ? 'guest' : 'editor';
+    const inviteRole = role === 'viewer' ? 'viewer' : role === 'admin' ? 'admin' : role === 'guest' ? 'guest' : 'editor';
 
     if (inviteRole === 'guest') {
       return reply.status(400).send({ error: 'invalid_role', message: 'The guest role is no longer supported. Use per-note collaboration instead.' });
+    }
+    // Editors may invite editors/viewers they can also promote later, but only
+    // owner/admin may create an admin invite (matching PATCH /members/:uid).
+    if (inviteRole === 'admin' && !isWorkspaceAdmin) {
+      return reply.status(403).send({ error: 'forbidden', message: 'Only workspace owners or admins can invite an admin.' });
+    }
+
+    const effectivePolicy = await getEffectivePolicyForWorkspace(workspaceId);
+    // collaboration.membersCanInvite defaults to false (stricter): editors may
+    // invite only when the effective org/workspace policy enables it. Owners
+    // and admins always keep their existing invite permission.
+    if (!isWorkspaceAdmin && policyValue(effectivePolicy, 'collaboration.membersCanInvite') !== true) {
+      return policyForbidden(reply, 'Only workspace owners or admins can invite members.');
     }
 
     // Plan gate runs after request validation so malformed requests keep
@@ -480,7 +560,10 @@ async function workspaceRoutes(app) {
       });
     }
 
-    const requireApproval = body.requireApproval ? 1 : 0;
+    const requireApproval = (
+      body.requireApproval
+      || policyValue(effectivePolicy, 'collaboration.requireInviteApproval') === true
+    ) ? 1 : 0;
 
     let target = null;
     if (username) {
@@ -508,6 +591,10 @@ async function workspaceRoutes(app) {
     if (existing) {
       return reply.status(409).send({ error: 'already_member', message: 'User is already a member of this workspace.' });
     }
+    const inviteWorkspace = await Workspace.findById(workspaceId, { orgId: 1 }).lean();
+    if (inviteWorkspace?.orgId && await isScimDeprovisioned(target.id, inviteWorkspace.orgId)) {
+      return reply.status(403).send({ error: 'account_deprovisioned', message: 'This account has been deprovisioned from this organization. Ask an organization admin to restore access.' });
+    }
 
     const { Subscription } = require('../models');
     if (!isEnterpriseMode()) {
@@ -526,22 +613,28 @@ async function workspaceRoutes(app) {
     const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
 
     await WorkspaceInvite.create({
+      id: crypto.randomUUID(),
       tokenHash,
       workspaceId,
+      invitedAccountId: target.id,
+      invitedBy: req.userId,
       role: inviteRole,
       requireApproval,
       expiresAt,
       maxUses: 0,
       usedCount: 0,
+      revokedAt: null,
       createdAt: new Date(),
     });
 
     const inviter = await Account.findById(req.userId, { username: 1 }).lean();
-    const wsName = await Workspace.findById(workspaceId, { nameEncrypted: 1 }).lean();
+    // Workspace names are end-to-end encrypted; never place the stored
+    // ciphertext into an email. Use a neutral label the recipient can resolve
+    // inside the client after joining.
     sendWorkspaceInviteEmail(app, target.id, {
       inviterName: inviter?.username || 'Someone',
-      workspaceName: wsName?.nameEncrypted || 'a workspace',
-      inviteUrl: `${process.env.INVITE_URL_SCHEME ?? 'beaver-notes://'}join/${rawToken}`,
+      workspaceName: 'a workspace',
+      inviteUrl: workspaceInviteUrl(rawToken),
       expiresIn: '7 days',
     });
 
@@ -551,6 +644,7 @@ async function workspaceRoutes(app) {
     return reply.status(201).send({
       workspaceId,
       token: rawToken,
+      inviteUrl: workspaceInviteUrl(rawToken),
       expiresAt,
       role: inviteRole,
       requireApproval: !!requireApproval,
@@ -575,14 +669,22 @@ async function workspaceRoutes(app) {
       return reply.status(400).send({ error: 'self_removal', message: 'Owners cannot remove themselves. Transfer ownership first.' });
     }
 
-    const result = await WorkspaceMember.deleteOne({ workspaceId, accountId: targetUserId });
-    if (result.deletedCount === 0) {
+    const removed = await transaction(async (client) => {
+      const result = await client.query(
+        'DELETE FROM workspace_members WHERE workspace_id = $1 AND account_id = $2',
+        [workspaceId, targetUserId]
+      );
+      if (result.rowCount === 0) return false;
+      // Membership, envelopes, note grants and the rotation marker move
+      // together: a removed member must never keep a usable note key after the
+      // matching workspace envelope is gone.
+      await removeMemberKeyMaterial(client, workspaceId, targetUserId);
+      return true;
+    });
+    if (!removed) {
       return reply.status(404).send({ error: 'not_found', message: 'Member not found in this workspace.' });
     }
     emitWebhookEvent('workspace.member_removed', { accountId: req.userId, workspaceId, memberId: targetUserId });
-
-    const { WorkspaceKey } = require('../models');
-    await WorkspaceKey.deleteMany({ workspaceId, userId: targetUserId });
 
     // Removing a member from ONE workspace drops the membership only. Sessions
     // are account-scoped (login does not know a workspace), so revoking here
@@ -608,7 +710,7 @@ async function workspaceRoutes(app) {
     const tokenHash = hashSessionId(rawToken);
     const invite = await WorkspaceInvite.findOne({ tokenHash }).lean();
 
-    if (!invite) {
+    if (!invite || invite.revokedAt) {
       return reply.status(404).send({ error: 'invite_not_found', message: 'Invite not found or already used.' });
     }
 
@@ -619,10 +721,15 @@ async function workspaceRoutes(app) {
     if (invite.maxUses > 0 && invite.usedCount >= invite.maxUses) {
       return reply.status(410).send({ error: 'invite_max_uses', message: 'This invite has reached its maximum number of uses.' });
     }
+    if (!await enforceSsoForWorkspace(req, reply, invite.workspaceId)) return;
 
     const existing = await WorkspaceMember.findOne({ workspaceId: invite.workspaceId, accountId: req.userId }).lean();
     if (existing) {
       return reply.status(409).send({ error: 'already_member', message: 'You are already a member of this workspace.' });
+    }
+    const inviteWorkspace = await Workspace.findById(invite.workspaceId, { orgId: 1 }).lean();
+    if (inviteWorkspace?.orgId && await isScimDeprovisioned(req.userId, inviteWorkspace.orgId)) {
+      return reply.status(403).send({ error: 'account_deprovisioned', message: 'This account has been deprovisioned from this organization. Ask an organization admin to restore access.' });
     }
 
     const joiner = await Account.findById(req.userId, { kemPublicKey: 1 }).lean();
@@ -648,11 +755,19 @@ async function workspaceRoutes(app) {
       });
     }
 
-    // requireApproval invites are request-access links; the owner must approve
+    // Workspace invites are email/username-targeted, so allowPublicLinks does
+    // not block them (there is no public workspace-link creation endpoint).
+    // A requireInviteApproval policy still forces the approval queue even for
+    // invites minted before the policy existed.
+    const effectivePolicy = await getEffectivePolicyForWorkspace(invite.workspaceId);
+    const approvalRequired = Boolean(invite.requireApproval)
+      || policyValue(effectivePolicy, 'collaboration.requireInviteApproval') === true;
+
+    // Approval invites are request-access links; the owner must approve
     // explicitly. Record a durable per-account request (mirrors org join
     // requests) so one approval grants only this account; the row's existence
     // is the pending state.
-    if (invite.requireApproval) {
+    if (approvalRequired) {
       await query(
         `INSERT INTO workspace_join_requests (id, workspace_id, invite_id, account_id, created_at)
          VALUES ($1, $2, $3, $4, $5) ON CONFLICT (invite_id, account_id) DO NOTHING`,
@@ -675,6 +790,7 @@ async function workspaceRoutes(app) {
     try {
       await WorkspaceMember.create({ workspaceId: invite.workspaceId, accountId: req.userId, role: invite.role, createdAt: new Date() });
       emitWebhookEvent('workspace.member_added', { accountId: req.userId, workspaceId: invite.workspaceId, memberId: req.userId, role: invite.role });
+      audit(req, 'member_joined', { workspaceId: invite.workspaceId, role: invite.role });
     } catch (e) {
       // The membership insert failed: return the consumed use so a transient
       // failure does not burn a limited invite.
@@ -794,7 +910,7 @@ async function workspaceRoutes(app) {
       return reply.status(err.statusCode).send({ error: err.code, message: err.message });
     }
 
-    const { rows: inviteRows } = await query('SELECT role FROM workspace_invites WHERE token_hash = $1', [request.invite_id]);
+    const { rows: inviteRows } = await query('SELECT role FROM workspace_invites WHERE token_hash = $1 AND revoked_at IS NULL', [request.invite_id]);
     const role = inviteRows[0]?.role;
     if (!role) {
       await query('DELETE FROM workspace_join_requests WHERE id = $1', [request.id]);
@@ -806,6 +922,11 @@ async function workspaceRoutes(app) {
         error: 'plan_upgrade_required',
         message: 'Shared workspaces require a team plan or higher.',
       });
+    }
+
+    const { rows: wsRows } = await query('SELECT org_id FROM workspaces WHERE id = $1', [request.workspace_id]);
+    if (wsRows[0]?.org_id && await isScimDeprovisioned(request.account_id, wsRows[0].org_id)) {
+      return reply.status(403).send({ error: 'account_deprovisioned', message: 'This account has been deprovisioned from this organization. Ask an organization admin to restore access.' });
     }
 
     await query(
@@ -940,27 +1061,40 @@ async function workspaceRoutes(app) {
     // target row vanished concurrently we must leave the workspace owned, not
     // demote ourselves into an ownerless state.
     if (role === 'owner' && targetUserId !== req.userId) {
-      const promoted = await WorkspaceMember.updateOne(
-        { workspaceId, accountId: targetUserId },
-        { $set: { role: 'owner' } }
-      );
-      if (promoted.modifiedCount === 0) {
-        return reply.status(404).send({ error: 'not_found', message: 'Member not found in this workspace.' });
+      let outcome;
+      try {
+        outcome = await transaction(async (client) => {
+          await client.query('SELECT id FROM workspaces WHERE id = $1 FOR UPDATE', [workspaceId]);
+          const targetRes = await client.query(
+            'SELECT role FROM workspace_members WHERE workspace_id = $1 AND account_id = $2 FOR UPDATE',
+            [workspaceId, targetUserId]
+          );
+          if (!targetRes.rows[0]) return { status: 404 };
+          await client.query(
+            "UPDATE workspace_members SET role = 'owner' WHERE workspace_id = $1 AND account_id = $2",
+            [workspaceId, targetUserId]
+          );
+          const demoted = await client.query(
+            "UPDATE workspace_members SET role = 'admin' WHERE workspace_id = $1 AND account_id = $2 AND role = 'owner'",
+            [workspaceId, req.userId]
+          );
+          if (demoted.rowCount === 0) {
+            throw Object.assign(new Error('ownership transfer conflict'), { code: 'OWNERSHIP_TRANSFER_CONFLICT' });
+          }
+          return { previousRole: targetRes.rows[0].role };
+        });
+      } catch (err) {
+        if (err?.code === 'OWNERSHIP_TRANSFER_CONFLICT') {
+          return reply.status(409).send({ error: 'ownership_transfer_conflict', message: 'Ownership transfer could not be completed. Try again.' });
+        }
+        throw err;
       }
-      const demoted = await WorkspaceMember.updateOne(
-        { workspaceId, accountId: req.userId, role: 'owner' },
-        { $set: { role: 'admin' } }
-      );
-      if (demoted.modifiedCount === 0) {
-        // Roll the promotion back so we never leave two owners or zero owners.
-        await WorkspaceMember.updateOne(
-          { workspaceId, accountId: targetUserId, role: 'owner' },
-          { $set: { role: target.role } }
-        );
-        return reply.status(409).send({ error: 'ownership_transfer_conflict', message: 'Ownership transfer could not be completed. Try again.' });
+      if (outcome.status === 404) {
+        return reply.status(404).send({ error: 'not_found', message: 'Member not found in this workspace.' });
       }
 
       app.log.info({ workspaceId, targetUserId, role, byUser: req.userId }, 'Workspace member role changed');
+      audit(req, 'member_role_changed', { workspaceId, targetUserId, role, previousRole: target.role });
       return reply.send({ updated: true });
     }
 
@@ -973,7 +1107,198 @@ async function workspaceRoutes(app) {
     }
 
     app.log.info({ workspaceId, targetUserId, role, byUser: req.userId }, 'Workspace member role changed');
+    audit(req, 'member_role_changed', { workspaceId, targetUserId, role, previousRole: target.role });
     return reply.send({ updated: true });
+  });
+
+  // Pending workspace invites (owner/admin). Only safe metadata is returned:
+  // no token hashes, raw tokens, or emails. Used/revoked invites are omitted;
+  // expired invites stay listed with status 'expired' so they can be resent.
+  app.get('/:id/invites', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    try {
+      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'admin']));
+    } catch (err) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+    const { rows } = await query(
+      `SELECT i.id, i.invited_account_id, i.role, i.require_approval, i.expires_at, i.created_at,
+              i.max_uses, i.used_count, i.revoked_at, a.username
+         FROM workspace_invites i
+         LEFT JOIN accounts a ON a.id = i.invited_account_id
+        WHERE i.workspace_id = $1 AND i.revoked_at IS NULL
+        ORDER BY i.created_at DESC`,
+      [workspaceId]
+    );
+    const now = Date.now();
+    const invites = rows
+      .filter((row) => !(Number(row.max_uses) > 0 && Number(row.used_count) >= Number(row.max_uses)))
+      .map((row) => {
+        const expiresMs = new Date(row.expires_at).getTime();
+        const status = Number.isFinite(expiresMs) && expiresMs < now ? 'expired' : 'pending';
+        return {
+          id: row.id,
+          accountId: row.invited_account_id ?? null,
+          username: row.username ?? null,
+          role: row.role,
+          requireApproval: Boolean(row.require_approval),
+          expiresAt: row.expires_at,
+          createdAt: row.created_at,
+          status,
+        };
+      });
+    return reply.send({ invites });
+  });
+
+  // Resend an invite: revoke the existing token immediately (old link fails)
+  // and mint a replacement row with a fresh raw token, same target/role/approval
+  // and a fresh 7-day expiry. The raw token is emailed only, never stored.
+  app.post('/:id/invites/:inviteId/resend', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    const inviteId = req.params.inviteId;
+    try {
+      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'admin']));
+    } catch (err) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+    const { rows } = await query(
+      'SELECT * FROM workspace_invites WHERE id = $1 AND workspace_id = $2',
+      [inviteId, workspaceId]
+    );
+    const old = rows[0];
+    if (!old || old.revoked_at) {
+      return reply.status(404).send({ error: 'not_found', message: 'Invite not found.' });
+    }
+    if (Number(old.max_uses) > 0 && Number(old.used_count) >= Number(old.max_uses)) {
+      return reply.status(404).send({ error: 'not_found', message: 'Invite not found.' });
+    }
+    if (!old.invited_account_id) {
+      return reply.status(409).send({ error: 'invite_target_missing', message: 'This invite has no target account; create a new invite.' });
+    }
+    const targetRows = (await query('SELECT id, username FROM accounts WHERE id = $1', [old.invited_account_id])).rows;
+    const target = targetRows[0];
+    if (!target) {
+      return reply.status(404).send({ error: 'not_found', message: 'Invited account no longer exists.' });
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = hashSessionId(rawToken);
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const createdAt = now.toISOString();
+    const newId = crypto.randomUUID();
+
+    await transaction(async (client) => {
+      await client.query(
+        'UPDATE workspace_invites SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 AND workspace_id = $3',
+        [createdAt, inviteId, workspaceId]
+      );
+      await client.query('DELETE FROM workspace_join_requests WHERE invite_id = $1', [old.token_hash]);
+      await client.query(
+        `INSERT INTO workspace_invites
+           (id, token_hash, workspace_id, invited_account_id, invited_by, role, require_approval,
+            expires_at, max_uses, used_count, revoked_at, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,0,0,NULL,$9)`,
+        [newId, tokenHash, workspaceId, old.invited_account_id, req.userId, old.role,
+          old.require_approval, expiresAt, createdAt]
+      );
+    });
+
+    const inviter = await Account.findById(req.userId, { username: 1 }).lean();
+    // Workspace names are end-to-end encrypted; never place the stored
+    // ciphertext into an email. Use a neutral label the recipient can resolve
+    // inside the client after joining.
+    sendWorkspaceInviteEmail(app, target.id, {
+      inviterName: inviter?.username || 'Someone',
+      workspaceName: 'a workspace',
+      inviteUrl: workspaceInviteUrl(rawToken),
+      expiresIn: '7 days',
+    });
+    app.log.info({ workspaceId, inviteId: newId, invitedUser: target.id, byUser: req.userId }, 'Workspace invite resent');
+    audit(req, 'member_added', { workspaceId, targetUserId: target.id, role: old.role });
+
+    const safe = {
+      id: newId,
+      accountId: target.id,
+      username: target.username ?? null,
+      role: old.role,
+      requireApproval: Boolean(old.require_approval),
+      expiresAt,
+      createdAt,
+      status: 'pending',
+    };
+    return reply.send({ ...safe, invite: safe });
+  });
+
+  app.delete('/:id/invites/:inviteId', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    const inviteId = req.params.inviteId;
+    try {
+      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'admin']));
+    } catch (err) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+    const { rows } = await query(
+      'SELECT token_hash FROM workspace_invites WHERE id = $1 AND workspace_id = $2',
+      [inviteId, workspaceId]
+    );
+    const invite = rows[0];
+    if (!invite) {
+      return reply.status(404).send({ error: 'not_found', message: 'Invite not found.' });
+    }
+    await transaction(async (client) => {
+      await client.query(
+        'UPDATE workspace_invites SET revoked_at = COALESCE(revoked_at, $1) WHERE id = $2 AND workspace_id = $3',
+        [new Date().toISOString(), inviteId, workspaceId]
+      );
+      await client.query('DELETE FROM workspace_join_requests WHERE invite_id = $1', [invite.token_hash]);
+    });
+    app.log.info({ workspaceId, inviteId, byUser: req.userId }, 'Workspace invite revoked');
+    return reply.send({ revoked: true });
+  });
+
+  // Everyday workspace Activity (owners/admins): human-readable lifecycle
+  // events projected from the allowlisted rows in audit_logs, independent of
+  // the Enterprise Organisation Audit gate. No raw action keys, UUIDs, IPs,
+  // account hashes or sealed metadata leave this route.
+  app.get('/:id/activity', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    try {
+      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'admin']));
+    } catch (err) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+
+    const filter = { workspaceId, action: { $in: ACTIVITY_ACTION_LIST } };
+    const fromTs = parseInt(req.query?.from, 10);
+    const toTs = parseInt(req.query?.to, 10);
+    if (Number.isFinite(fromTs) || Number.isFinite(toTs)) {
+      filter.createdAt = {};
+      if (Number.isFinite(fromTs)) filter.createdAt.$gte = new Date(fromTs);
+      if (Number.isFinite(toTs)) filter.createdAt.$lte = new Date(toTs);
+    }
+    const requestedLimit = parseInt(req.query?.limit ?? '100', 10);
+    const limit = Math.min(Number.isFinite(requestedLimit) && requestedLimit > 0 ? requestedLimit : 100, 200);
+
+    const logs = await AuditLog
+      .find(filter, { action: 1, metadataSealed: 1, createdAt: 1 })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .lean();
+    const activity = await serializeWorkspaceActivity(logs);
+    return reply.send({ activity });
   });
 
   app.get('/:id/members', {
@@ -1166,6 +1491,131 @@ async function workspaceRoutes(app) {
     audit(req, 'workspace_key_provisioned', { workspaceId, targetUserIds: targetIds });
 
     return reply.status(201).send({ provisioned: true, stored, existing: stored < recipients.length });
+  });
+
+  // Client-driven workspace-key rotation after a member was removed. The
+  // caller must be a key-holding member with a writable role; the submitted
+  // envelope set atomically REPLACES every envelope under a new generation, so
+  // the removed member's devices lose theirs and a pre-rotation envelope
+  // cannot be replayed. The server stays zero-knowledge: it stores opaque
+  // wrapped strings only and records the generation.
+  app.post('/:id/keys/rotate', {
+    ...rateLimit,
+    ...protect,
+    bodyLimit: ROTATION_BODY_LIMIT,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    try {
+      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'admin', 'editor']));
+    } catch (err) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+
+    // Same key-holder gate as POST /:id/keys: a member without an envelope
+    // cannot know the workspace key, so it must never replace the envelopes of
+    // those who do. A keyless workspace (first provisioner) is still allowed.
+    const existingEnvelopes = await listEnvelopes(workspaceId);
+    if (existingEnvelopes.length > 0 && !existingEnvelopes.some((e) => e.user_id === req.userId)) {
+      return reply.status(403).send({
+        error: 'forbidden',
+        message: 'Only a member who holds the workspace key can rotate it.',
+      });
+    }
+    // Bind the rotation to the generation this caller could actually see;
+    // rotateWorkspaceKey re-checks it under the workspace row lock.
+    const observedGeneration = existingEnvelopes.reduce(
+      (max, e) => Math.max(max, Number(e.generation ?? 0)),
+      0
+    );
+
+    const body = req.body ?? {};
+    const { nameEncrypted, recipients, vaultWrappedKeys } = body;
+    // The name is encrypted under the workspace key, so it must be re-encrypted
+    // by the rotating client; the server cannot rewrite it itself.
+    if (typeof nameEncrypted !== 'string' || !nameEncrypted || nameEncrypted.length > 8192) {
+      return reply.status(400).send({
+        error: 'validation_error',
+        message: 'nameEncrypted is required; the workspace name must be re-encrypted under the new key.',
+      });
+    }
+    if (!Array.isArray(recipients) || recipients.length === 0) {
+      return reply.status(400).send({ error: 'validation_error', message: 'recipients array is required.' });
+    }
+    if (recipients.length > 200) {
+      return reply.status(400).send({ error: 'validation_error', message: 'Too many recipients.' });
+    }
+    const seenRecipients = new Set();
+    for (const r of recipients) {
+      if (!r || typeof r.userId !== 'string' || !r.userId || typeof r.wrappedKey !== 'string' || !r.wrappedKey) {
+        return reply.status(400).send({ error: 'validation_error', message: 'Each recipient needs userId and wrappedKey.' });
+      }
+      if (r.deviceId !== undefined && (typeof r.deviceId !== 'string' || !r.deviceId)) {
+        return reply.status(400).send({ error: 'validation_error', message: 'deviceId must be a non-empty string when provided.' });
+      }
+      // Rotation INSERTs without ON CONFLICT, so a duplicated slot would 500.
+      const slot = `${r.userId}:${r.deviceId || 'default'}`;
+      if (seenRecipients.has(slot)) {
+        return reply.status(400).send({ error: 'validation_error', message: `Duplicate recipient for ${slot}.` });
+      }
+      seenRecipients.add(slot);
+    }
+    if (vaultWrappedKeys !== undefined
+      && (typeof vaultWrappedKeys !== 'string' || !vaultWrappedKeys || vaultWrappedKeys.length > 8192)) {
+      return reply.status(400).send({ error: 'validation_error', message: 'vaultWrappedKeys must be a non-empty string.' });
+    }
+
+    // Every recipient must be a current member: a removed user must never be
+    // wrapped back in by a stale or malicious caller.
+    const targetIds = [...new Set(recipients.map((r) => r.userId))];
+    const targets = await WorkspaceMember.find({ workspaceId, accountId: { $in: targetIds } }).lean();
+    const targetSet = new Set(targets.map((m) => m.accountId));
+    for (const id of targetIds) {
+      if (!targetSet.has(id)) {
+        return reply.status(404).send({ error: 'not_found', message: 'Target is not a workspace member.' });
+      }
+    }
+
+    const outcome = await rotateWorkspaceKey({
+      workspaceId,
+      recipients,
+      nameEncrypted,
+      vaultWrappedKeys,
+      observedGeneration,
+    });
+    if (outcome.notFound) {
+      return reply.status(404).send({ error: 'not_found', message: 'Workspace not found.' });
+    }
+    if (outcome.conflict) {
+      return reply.status(409).send({
+        error: 'rotation_conflict',
+        message: 'Another rotation completed first; refresh the workspace key and retry.',
+      });
+    }
+    if (outcome.vaultRequired) {
+      return reply.status(400).send({
+        error: 'vault_key_required',
+        message: 'This workspace has a vault-wrapped key; vaultWrappedKeys for the new key is required.',
+      });
+    }
+    if (outcome.incomplete) {
+      return reply.status(409).send({
+        error: 'rotation_incomplete',
+        missingUserIds: outcome.missingUserIds,
+        message: 'Every current workspace member needs an envelope after rotation.',
+      });
+    }
+
+    app.log.info(
+      { workspaceId, byUser: req.userId, generation: outcome.generation, recipients: recipients.length },
+      'Workspace key rotated'
+    );
+    audit(req, 'workspace_keys_rotated', {
+      workspaceId,
+      generation: outcome.generation,
+      recipientCount: recipients.length,
+    });
+
+    return reply.send({ stored: outcome.stored, generation: outcome.generation });
   });
 }
 

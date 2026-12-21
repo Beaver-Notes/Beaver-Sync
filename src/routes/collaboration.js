@@ -4,8 +4,17 @@ const crypto = require('crypto');
 const { z } = require('zod');
 const { transaction, query } = require('../db');
 const { Account, NoteKey, NoteInvitation, NoteInviteLink } = require('../models');
+const { noteInviteUrl } = require('../lib/invite-links');
 const { publishUserNotification } = require('../lib/user-notifications');
 const { noteAudienceIds, resolveNoteAccess } = require('../lib/note-access');
+const {
+  enforceSsoForNote,
+  enforceSsoForWorkspace,
+  getEffectivePolicyForNote,
+  getEffectivePolicyForWorkspace,
+  policyForbidden,
+  policyValue,
+} = require('../lib/policy');
 const {
   addRecipientsIfAbsent,
   rotateNoteKey,
@@ -192,6 +201,7 @@ async function resolveNoteWorkspaceId(noteId, preferredUserId = null) {
 // created a note first invites people. The claim is atomic and requires
 // provable ownership, so a stranger who guesses a noteId cannot self-grant.
 async function requireCollaborator(reply, noteId, userId, { bootstrap = false, workspaceId = null, req = null } = {}) {
+  if (req && !await enforceSsoForNote(req, reply, noteId, workspaceId)) return null;
   const existing = await NoteInvitation.findOne({ noteId, userId }).lean();
   if (existing) return existing;
 
@@ -237,8 +247,8 @@ async function requireCollaborator(reply, noteId, userId, { bootstrap = false, w
 
 // Only a note's editors (its owner is represented as an editor invitation) may
 // see and act on join requests. A viewer collaborator is not an approver.
-async function requireNoteApprover(reply, noteId, userId) {
-  const membership = await requireCollaborator(reply, noteId, userId);
+async function requireNoteApprover(reply, noteId, userId, req = null) {
+  const membership = await requireCollaborator(reply, noteId, userId, { req });
   if (!membership) return null;
   if (membership !== true && membership.role !== 'editor') {
     reply.status(403).send({ error: 'forbidden', message: 'Only editors can manage join requests.' });
@@ -282,7 +292,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
-    const membership = await requireCollaborator(reply, noteId, req.userId);
+    const membership = await requireCollaborator(reply, noteId, req.userId, { req });
     if (!membership) return;
 
     const { recipients } = req.body ?? {};
@@ -362,7 +372,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
-    const membership = await requireCollaborator(reply, noteId, req.userId);
+    const membership = await requireCollaborator(reply, noteId, req.userId, { req });
     if (!membership) return;
     if (membership !== true && membership.role !== 'editor') {
       return reply.status(403).send({ error: 'forbidden', message: 'Only editors can rotate the note key.' });
@@ -486,7 +496,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
-    const membership = await requireCollaborator(reply, noteId, req.userId);
+    const membership = await requireCollaborator(reply, noteId, req.userId, { req });
     if (!membership) return;
 
     const anyKey = await noteHasAnyKey(noteId);
@@ -528,7 +538,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'validation_error', message: 'targetDeviceId required.' });
     }
 
-    const membership = await requireCollaborator(reply, noteId, req.userId);
+    const membership = await requireCollaborator(reply, noteId, req.userId, { req });
     if (!membership) return;
 
     await createKeyDistributionRequest({ noteId, userId: req.userId, targetDeviceId });
@@ -565,7 +575,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'validation_error', message: 'targetDeviceId required.' });
     }
 
-    const membership = await requireCollaborator(reply, req.params.noteId, req.userId);
+    const membership = await requireCollaborator(reply, req.params.noteId, req.userId, { req });
     if (!membership) return;
 
     await deleteKeyDistributionRequest({ noteId: req.params.noteId, userId: req.userId, targetDeviceId });
@@ -587,7 +597,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'validation_error', message: 'recipientUserId and wrappedKey are required.' });
     }
 
-    const membership = await requireCollaborator(reply, noteId, req.userId);
+    const membership = await requireCollaborator(reply, noteId, req.userId, { req });
     if (!membership) return;
 
     const isCollab = await NoteInvitation.findOne({ noteId, userId: recipientUserId }).lean();
@@ -764,6 +774,14 @@ async function collaborationRoutes(app) {
     });
     if (!membership) return;
 
+    const guestPolicy = await getEffectivePolicyForNote(noteId, typeof workspaceId === 'string' ? workspaceId : null);
+    if (policyValue(guestPolicy, 'collaboration.allowGuests') === false) {
+      return reply.status(403).send({
+        error: 'guests_disabled',
+        message: 'Guest collaboration invitations are disabled by policy.',
+      });
+    }
+
     let target = null;
     if (username) {
       const normalized = username.trim().toLowerCase();
@@ -831,7 +849,7 @@ async function collaborationRoutes(app) {
     sendNoteInviteEmail(app, target.id, {
       inviterName: inviter?.username || 'Someone',
       noteTitle: noteId, // title is encrypted server-side; pass noteId as a stable label
-      inviteUrl: `${process.env.INVITE_URL_SCHEME ?? 'beaver-notes://'}join/${rawToken}`,
+      inviteUrl: noteInviteUrl(rawToken),
       expiresIn: '7 days',
     });
 
@@ -894,7 +912,7 @@ async function collaborationRoutes(app) {
       return reply.status(400).send({ error: 'invalid_user_id', message: 'Invalid user ID.' });
     }
 
-    const membership = await requireCollaborator(reply, noteId, req.userId);
+    const membership = await requireCollaborator(reply, noteId, req.userId, { req });
     if (!membership) return;
     if (membership !== true && membership.role !== 'editor') {
       return reply.status(403).send({ error: 'forbidden', message: 'Only editors can remove collaborators.' });
@@ -960,6 +978,13 @@ async function collaborationRoutes(app) {
       }
     }
 
+    const effectivePolicy = await getEffectivePolicyForNote(noteId, resolvedWorkspaceId);
+    if (policyValue(effectivePolicy, 'collaboration.allowPublicLinks') === false) {
+      return policyForbidden(reply, 'Public invite links are disabled by policy.');
+    }
+    const approvalRequired = Boolean(requireApproval)
+      || policyValue(effectivePolicy, 'collaboration.requireInviteApproval') === true;
+
     const linkId = crypto.randomUUID();
     const rawToken = derivedLinkToken(linkId) ?? generateToken();
     const tokenHash = hashToken(rawToken);
@@ -978,15 +1003,16 @@ async function collaborationRoutes(app) {
       createdBy: req.userId,
       tokenHash,
       role,
-      requireApproval: requireApproval ? 1 : 0,
+      requireApproval: approvalRequired ? 1 : 0,
       expiresAt,
     });
 
     return reply.status(201).send({
       id: link.id,
       token: rawToken,
+      inviteUrl: noteInviteUrl(rawToken),
       role,
-      requireApproval: requireApproval,
+      requireApproval: approvalRequired,
       expiresAt,
       createdAt: link.createdAt,
       ...verification,
@@ -1008,7 +1034,7 @@ async function collaborationRoutes(app) {
       links: links.map((l) => {
         const derived = derivedLinkToken(l.id);
         if (derived && hashToken(derived) === l.tokenHash) {
-          return { ...l, token: derived };
+          return { ...l, token: derived, inviteUrl: noteInviteUrl(derived) };
         }
         return l;
       }),
@@ -1046,11 +1072,21 @@ async function collaborationRoutes(app) {
       return reply.send({ success: true, message: 'Already a member.', noteId: link.noteId, role: existing.role });
     }
 
-    // `requireApproval` links are request-access links: joining silently would
-    // make the setting a lie. Record a durable per-account request (mirroring
+    const joinWorkspaceId = await resolveNoteWorkspaceId(link.noteId, link.createdBy);
+    if (!await enforceSsoForWorkspace(req, reply, joinWorkspaceId)) return;
+    const effectivePolicy = await getEffectivePolicyForWorkspace(joinWorkspaceId);
+    if (policyValue(effectivePolicy, 'collaboration.allowPublicLinks') === false) {
+      return policyForbidden(reply, 'Public invite links are disabled by policy.');
+    }
+    const approvalRequired = Boolean(link.requireApproval)
+      || policyValue(effectivePolicy, 'collaboration.requireInviteApproval') === true;
+
+    // Approval links are request-access links: joining silently would make the
+    // setting a lie — including when policy forces approval on an older link
+    // created without the flag. Record a durable per-account request (mirroring
     // org_join_requests) so one editor approval can grant this account and no
     // one else; the row's existence is the pending state.
-    if (link.requireApproval) {
+    if (approvalRequired) {
       await query(
         `INSERT INTO note_join_requests (id, note_id, invite_id, account_id, created_at)
          VALUES ($1, $2, $3, $4, $5) ON CONFLICT (invite_id, account_id) DO NOTHING`,
@@ -1064,7 +1100,6 @@ async function collaborationRoutes(app) {
       });
     }
 
-    const joinWorkspaceId = await resolveNoteWorkspaceId(link.noteId, link.createdBy);
     await NoteInvitation.create({
       noteId: link.noteId,
       userId: req.userId,
@@ -1090,7 +1125,7 @@ async function collaborationRoutes(app) {
     if (!NoteIdSchema.safeParse(noteId).success) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
-    if (!(await requireNoteApprover(reply, noteId, req.userId))) return;
+    if (!(await requireNoteApprover(reply, noteId, req.userId, req))) return;
 
     const { rows } = await query(
       `SELECT r.id, r.note_id, r.account_id, r.created_at, l.role, a.username
@@ -1159,7 +1194,7 @@ async function collaborationRoutes(app) {
     if (!request) {
       return reply.status(404).send({ error: 'not_found', message: 'Join request not found or already handled.' });
     }
-    if (!(await requireNoteApprover(reply, request.note_id, req.userId))) return;
+    if (!(await requireNoteApprover(reply, request.note_id, req.userId, req))) return;
 
     const { rows: linkRows } = await query('SELECT role FROM note_invite_links WHERE id = $1', [request.invite_id]);
     const role = linkRows[0]?.role;
@@ -1211,7 +1246,7 @@ async function collaborationRoutes(app) {
     if (!request) {
       return reply.status(404).send({ error: 'not_found', message: 'Join request not found or already handled.' });
     }
-    if (!(await requireNoteApprover(reply, request.note_id, req.userId))) return;
+    if (!(await requireNoteApprover(reply, request.note_id, req.userId, req))) return;
 
     await query('DELETE FROM note_join_requests WHERE id = $1', [request.id]);
     app.log.info(

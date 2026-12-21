@@ -158,8 +158,45 @@ async function buildApp() {
   });
 
 
+  // SCIM 2.0 clients send application/scim+json; parse it like JSON.
+  app.addContentTypeParser('application/scim+json', { parseAs: 'string' }, (_req, body, done) => {
+    if (body === '' || body === undefined) return done(null, {});
+    try {
+      done(null, JSON.parse(body));
+    } catch (err) {
+      err.statusCode = 400;
+      done(err, undefined);
+    }
+  });
+
+  // Standard SAML HTTP-POST binding posts application/x-www-form-urlencoded
+  // (SAMLResponse + RelayState), not JSON. Keep the JSON parser above for API
+  // clients/tests and parse the form body into a plain object for node-saml.
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, body, done) => {
+    if (body === '' || body === undefined) return done(null, {});
+    try {
+      const parsed = {};
+      for (const [key, value] of new URLSearchParams(String(body))) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        parsed[key] = value;
+      }
+      done(null, parsed);
+    } catch (err) {
+      err.statusCode = 400;
+      done(err, undefined);
+    }
+  });
+
   app.addContentTypeParser(
     'application/octet-stream',
+    { parseAs: 'buffer' },
+    (_req, body, done) => done(null, body)
+  );
+
+  // Raw JPEG avatar uploads (profile/workspace/organisation). Route-level
+  // bodyLimit (600 KiB) and handler validation enforce the 512 KiB cap.
+  app.addContentTypeParser(
+    'image/jpeg',
     { parseAs: 'buffer' },
     (_req, body, done) => done(null, body)
   );
@@ -211,9 +248,12 @@ async function buildApp() {
     app.log.warn({ err: err?.message }, 'fastify-compress unavailable, continuing without gzip/br');
   }
 
+  const corsMaxAgeRaw = Number.parseInt(process.env.CORS_MAX_AGE_SECONDS ?? '600', 10);
+  const corsMaxAge = Number.isFinite(corsMaxAgeRaw) && corsMaxAgeRaw >= 0 ? corsMaxAgeRaw : 600;
   await app.register(require('@fastify/cors'), {
     origin: require('./lib/cors-origins').buildCorsOrigin(),
     credentials: true,
+    maxAge: corsMaxAge,
   });
 
   await app.register(require('@fastify/cookie'), {
@@ -286,7 +326,13 @@ async function buildApp() {
   await app.register(require('./routes/comments'),    { prefix: '/comments' });
   await app.register(require('./routes/activity'),    { prefix: '/activity' });
   await app.register(require('./routes/sso-admin'));
+  await app.register(require('./routes/scim-admin'));
+  await app.register(require('./routes/org-admin-roles'));
+  await app.register(require('./routes/scim'), { prefix: '/scim/v2' });
   await app.register(require('./routes/webhook-subscriptions').webhookSubscriptionRoutes, { prefix: '/webhooks/subscriptions' });
+  await app.register(require('./routes/invite-relay'));
+  await app.register(require('./routes/policies'));
+  await app.register(require('./routes/images'));
 
   // SV-3: the retry sweep. `enqueue` already makes the first attempt inline,
   // so this only picks up what failed or was deferred; `unref` keeps it from
@@ -387,6 +433,17 @@ async function start() {
 
   getDb();
   app.log.info('Database connected');
+
+  // Apply due account deletions at startup and on an interval: the request
+  // only stores a plan, so nothing is purged unless this sweep runs.
+  const { purgeDueAccountDeletions } = require('./lib/account-lifecycle');
+  const runAccountPurge = () =>
+    purgeDueAccountDeletions({ log: app.log }).catch((err) => app.log.error({ err }, 'Account deletion purge sweep failed'));
+  await runAccountPurge();
+  const accountPurgeIntervalMs = Math.max(1000, parseInt(process.env.ACCOUNT_PURGE_INTERVAL_MS ?? '3600000', 10));
+  const accountPurgeInterval = setInterval(runAccountPurge, accountPurgeIntervalMs);
+  accountPurgeInterval.unref?.();
+  app.addHook('onClose', async () => clearInterval(accountPurgeInterval));
 
   try {
     const { ensureBucket } = require('./services/r2');

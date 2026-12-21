@@ -6,6 +6,7 @@ const { NoteComment, NoteCommentReaction, NoteInvitation } = require('../models'
 const { query } = require('../db');
 const { publishUserNotification } = require('../lib/user-notifications');
 const { resolveNoteAccess } = require('../lib/note-access');
+const { enforceSsoForNote } = require('../lib/policy');
 const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 
 const BODY_LIMIT = parseInt(process.env.COMMENTS_BODY_LIMIT_BYTES ?? '8192', 10);
@@ -73,6 +74,7 @@ async function commentRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, noteId)) return;
     if (!await requireCollaborator(noteId, req.userId)) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
     }
@@ -118,6 +120,7 @@ async function commentRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, noteId)) return;
     if (!await requireCollaborator(noteId, req.userId)) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
     }
@@ -213,6 +216,7 @@ async function commentRoutes(app) {
       return reply.status(403).send({ error: 'forbidden', message: 'Can only edit your own comments.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, existing.noteId)) return;
     if (!await requireCollaborator(existing.noteId, req.userId)) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
     }
@@ -249,6 +253,7 @@ async function commentRoutes(app) {
       return reply.status(403).send({ error: 'forbidden', message: 'Can only delete your own comments.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, existing.noteId)) return;
     if (!await requireCollaborator(existing.noteId, req.userId)) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
     }
@@ -275,6 +280,7 @@ async function commentRoutes(app) {
       return reply.status(404).send({ error: 'not_found', message: 'Comment not found.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, existing.noteId)) return;
     const invite = await requireCollaborator(existing.noteId, req.userId);
     if (!invite) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
@@ -308,6 +314,7 @@ async function commentRoutes(app) {
     }
 
     // Any collaborator (viewer or editor) may react — same gate as reading.
+    if (!await enforceSsoForNote(req, reply, existing.noteId)) return;
     if (!await requireCollaborator(existing.noteId, req.userId)) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
     }

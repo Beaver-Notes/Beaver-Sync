@@ -102,6 +102,51 @@ async function ensureSchema() {
     try {
       await query('CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_keys_device ON workspace_keys(workspace_id, user_id, device_id)');
     } catch {}
+    // Workspace admin is a valid invitable role. Widen the legacy CHECK that
+    // only allowed editor/viewer; fresh schema already has admin so this only
+    // replaces an existing old constraint, idempotently.
+    try {
+      await query(`DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'workspace_invites'::regclass
+      AND conname = 'workspace_invites_role_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%admin%'
+  ) THEN
+    ALTER TABLE workspace_invites DROP CONSTRAINT workspace_invites_role_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'workspace_invites'::regclass
+      AND conname = 'workspace_invites_role_check'
+  ) THEN
+    ALTER TABLE workspace_invites ADD CONSTRAINT workspace_invites_role_check CHECK (role IN ('editor', 'viewer', 'admin'));
+  END IF;
+END $$`);
+    } catch {}
+    // Membership admin is an Enterprise organization role with membership-only
+    // powers. Widen the legacy CHECK idempotently; existing rows stay unchanged.
+    try {
+      await query(`DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_members'::regclass
+      AND conname = 'org_members_role_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%membership_admin%'
+  ) THEN
+    ALTER TABLE org_members DROP CONSTRAINT org_members_role_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_members'::regclass
+      AND conname = 'org_members_role_check'
+  ) THEN
+    ALTER TABLE org_members ADD CONSTRAINT org_members_role_check CHECK (role IN ('owner', 'admin', 'membership_admin', 'member'));
+  END IF;
+END $$`);
+    } catch {}
     // 04.1: asset quota reservations (presign preflight + reap)
     try {
       await query(`CREATE TABLE IF NOT EXISTS asset_reservations (
@@ -122,6 +167,16 @@ async function ensureSchema() {
     // the current generation is server-recorded.
     try {
       await query('ALTER TABLE note_keys ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0');
+    } catch {}
+    // Client-driven workspace-key rotation: the generation stamps each
+    // rotation of the workspace key, and the marker asks an online key-holder
+    // client to rotate after a member was removed. The server never mints or
+    // decrypts a workspace key.
+    try {
+      await query('ALTER TABLE workspace_keys ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0');
+    } catch {}
+    try {
+      await query('ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS key_rotation_needed BOOLEAN NOT NULL DEFAULT FALSE');
     } catch {}
     // Invitations carry the owning workspace so shared-with-me can resolve a note
     // before its first push. Nullable, and SET NULL rather than CASCADE so
@@ -181,6 +236,181 @@ END $$`);
     try {
       await query('CREATE INDEX IF NOT EXISTS idx_note_comment_reactions_comment ON note_comment_reactions(comment_id)');
     } catch {}
+    // Phase 0: server-held scoped admin policies (org/workspace), versioned.
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS scope_policies (
+        scope_type TEXT NOT NULL CHECK (scope_type IN ('org', 'workspace')),
+        scope_id   TEXT NOT NULL,
+        policy     JSONB NOT NULL DEFAULT '{}'::jsonb,
+        revision   INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+        updated_by TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (scope_type, scope_id)
+      )`);
+    } catch {}
+    // Auth provenance for security.requireSso. Existing session/refresh rows
+    // predate the column and default to 'legacy' (non-SSO), never 'sso', so
+    // enabling the policy cannot silently bless old credentials.
+    try {
+      await query("ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auth_method TEXT NOT NULL DEFAULT 'legacy'");
+    } catch {}
+    try {
+      await query("ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS auth_method TEXT NOT NULL DEFAULT 'legacy'");
+    } catch {}
+    try {
+      await query('ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL');
+    } catch {}
+    for (const table of ['sessions', 'refresh_tokens']) {
+      try {
+        await query(`DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = '${table}'::regclass
+       AND conname = '${table}_auth_method_check'
+  ) THEN
+    ALTER TABLE ${table} ADD CONSTRAINT ${table}_auth_method_check
+      CHECK (auth_method IN ('password', 'passkey', 'sso', 'legacy', 'unknown'));
+  END IF;
+END $$`);
+      } catch {}
+    }
+    // Redesign 2026: org-scoped workspace access matrix, invite lifecycle
+    // metadata, org-scoped SSO configs and small JPEG avatars. All additive so
+    // existing workspace SSO configs and legacy invites remain valid.
+    try { await query('ALTER TABLE sso_configs ADD COLUMN IF NOT EXISTS org_id TEXT REFERENCES organizations(id) ON DELETE CASCADE'); } catch {}
+    try { await query('ALTER TABLE sso_configs ALTER COLUMN workspace_id DROP NOT NULL'); } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_sso_configs_org ON sso_configs(org_id)'); } catch {}
+    try { await query('ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS id TEXT'); } catch {}
+    try { await query('ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS invited_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL'); } catch {}
+    try { await query('ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS invited_by TEXT REFERENCES accounts(id) ON DELETE SET NULL'); } catch {}
+    try { await query('ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ'); } catch {}
+    try { await query("UPDATE workspace_invites SET id = md5(random()::text || clock_timestamp()::text) WHERE id IS NULL"); } catch {}
+    try { await query("ALTER TABLE workspace_invites ALTER COLUMN id SET DEFAULT md5(random()::text || clock_timestamp()::text)"); } catch {}
+    try { await query('ALTER TABLE workspace_invites ALTER COLUMN id SET NOT NULL'); } catch {}
+    try { await query('CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_invites_id ON workspace_invites(id)'); } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_workspace_invites_workspace ON workspace_invites(workspace_id)'); } catch {}
+    for (const table of ['accounts', 'workspaces', 'organizations']) {
+      try { await query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS image_jpeg BYTEA`); } catch {}
+      try { await query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS image_updated_at TIMESTAMPTZ`); } catch {}
+    }
+    // Temporary members, default workspaces, scoped org admin roles, SCIM.
+    try { await query('ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE'); } catch {}
+    try { await query('ALTER TABLE org_members ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ'); } catch {}
+    try { await query('ALTER TABLE org_invites ADD COLUMN IF NOT EXISTS duration_days INTEGER'); } catch {}
+    try {
+      await query(`DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_members'::regclass
+      AND conname = 'org_members_role_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%temporary_member%'
+  ) THEN
+    ALTER TABLE org_members DROP CONSTRAINT org_members_role_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_members'::regclass
+      AND conname = 'org_members_role_check'
+  ) THEN
+    ALTER TABLE org_members ADD CONSTRAINT org_members_role_check
+      CHECK (role IN ('owner', 'admin', 'membership_admin', 'member', 'temporary_member'));
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_invites'::regclass
+      AND conname = 'org_invites_role_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%temporary_member%'
+  ) THEN
+    ALTER TABLE org_invites DROP CONSTRAINT org_invites_role_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_invites'::regclass
+      AND conname = 'org_invites_role_check'
+  ) THEN
+    ALTER TABLE org_invites ADD CONSTRAINT org_invites_role_check
+      CHECK (role IN ('member', 'admin', 'temporary_member'));
+  END IF;
+END $$`);
+    } catch {}
+    try { await query("CREATE INDEX IF NOT EXISTS idx_org_members_expires ON org_members(expires_at) WHERE role = 'temporary_member'"); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS org_admin_roles (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        permissions JSONB NOT NULL DEFAULT '[]'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_org_admin_roles_org ON org_admin_roles(org_id)'); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS org_admin_role_assignments (
+        org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        role_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (org_id, account_id, role_id)
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_org_admin_role_assignments_account ON org_admin_role_assignments(account_id)'); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS scim_tokens (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_used_at TIMESTAMPTZ
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_scim_tokens_org ON scim_tokens(org_id)'); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS scim_groups (
+        id TEXT PRIMARY KEY,
+        org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        display_name TEXT NOT NULL,
+        external_id TEXT,
+        workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+        role TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('editor', 'viewer', 'admin')),
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_scim_groups_org ON scim_groups(org_id)'); } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_scim_groups_workspace ON scim_groups(workspace_id)'); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS scim_group_members (
+        group_id TEXT NOT NULL REFERENCES scim_groups(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        PRIMARY KEY (group_id, account_id)
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_scim_group_members_account ON scim_group_members(account_id)'); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS scim_deprovisioned_users (
+        org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        deprovisioned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        source TEXT NOT NULL DEFAULT 'scim',
+        PRIMARY KEY (org_id, account_id)
+      )`);
+    } catch {}
+    // Existing rows predate the source column and stay valid as SCIM blocks.
+    try { await query("ALTER TABLE scim_deprovisioned_users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'scim'"); } catch {}
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS account_deletions (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+        requested_at TIMESTAMPTZ NOT NULL,
+        purge_after TIMESTAMPTZ NOT NULL,
+        plan JSONB NOT NULL,
+        restore_token_hash TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_account_deletions_purge ON account_deletions(purge_after)'); } catch {}
   } finally {
     try {
       await lockClient.query('SELECT pg_advisory_unlock($1)', [SCHEMA_ADVISORY_LOCK_KEY]);

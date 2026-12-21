@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS accounts (
   wrapped_aek           TEXT,
   recovery_code_hash    TEXT,
   recovery_code_generated_at TIMESTAMPTZ,
+  image_jpeg            BYTEA,
+  image_updated_at      TIMESTAMPTZ,
   created_at            TEXT NOT NULL
 );
 
@@ -28,6 +30,18 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_secret_sealed TEXT; -- sealed
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_pending_secret_sealed TEXT; -- sealed to the server with a server-held key, not end-to-end
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_pending_expires_at TIMESTAMPTZ;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS totp_last_timestep BIGINT;
+
+-- 30-day deletion retention: the account stays intact until the purge worker
+-- applies the stored plan (workspace delete/transfer) and removes the account.
+CREATE TABLE IF NOT EXISTS account_deletions (
+  account_id        TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  requested_at      TIMESTAMPTZ NOT NULL,
+  purge_after       TIMESTAMPTZ NOT NULL,
+  plan              JSONB NOT NULL,
+  restore_token_hash TEXT NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_deletions_purge ON account_deletions(purge_after);
 
 CREATE TABLE IF NOT EXISTS ws_tickets (
   id_hash       TEXT PRIMARY KEY,
@@ -57,6 +71,8 @@ CREATE TABLE IF NOT EXISTS organizations (
   slug TEXT UNIQUE,
   emoji TEXT,
   color TEXT,
+  image_jpeg BYTEA,
+  image_updated_at TIMESTAMPTZ,
   created_at TEXT NOT NULL
 );
 
@@ -70,6 +86,10 @@ CREATE TABLE IF NOT EXISTS workspaces (
   data_residency     TEXT NOT NULL DEFAULT 'auto' CHECK(data_residency IN ('auto', 'eu', 'us', 'asia', 'custom')),
   emoji              TEXT,
   color              TEXT,
+  image_jpeg         BYTEA,
+  image_updated_at   TIMESTAMPTZ,
+  is_default         BOOLEAN NOT NULL DEFAULT FALSE,
+  key_rotation_needed BOOLEAN NOT NULL DEFAULT FALSE,
   created_at         TEXT NOT NULL
 );
 
@@ -77,6 +97,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   id_hash                 TEXT PRIMARY KEY,
   account_id              TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   workspace_id            TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+  auth_method             TEXT NOT NULL DEFAULT 'legacy' CHECK (auth_method IN ('password', 'passkey', 'sso', 'legacy', 'unknown')),
   device_label            TEXT NOT NULL DEFAULT 'Unknown Device',
   device_id               TEXT,
   device_fingerprint_hash TEXT,
@@ -94,6 +115,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
   id_hash          TEXT PRIMARY KEY,
   account_id       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   session_id_hash  TEXT,
+  auth_method      TEXT NOT NULL DEFAULT 'legacy' CHECK (auth_method IN ('password', 'passkey', 'sso', 'legacy', 'unknown')),
+  workspace_id     TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
   device_label     TEXT NOT NULL DEFAULT 'Unknown Device',
   device_id        TEXT,
   expires_at       TEXT NOT NULL,
@@ -178,6 +201,7 @@ CREATE TABLE IF NOT EXISTS workspace_keys (
   user_id      TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   device_id    TEXT,
   wrapped_key  TEXT NOT NULL,
+  generation   BIGINT NOT NULL DEFAULT 0,
   created_at   TEXT NOT NULL
 );
 
@@ -206,13 +230,13 @@ CREATE INDEX IF NOT EXISTS idx_org_keys_user ON org_keys(user_id);
 CREATE TABLE IF NOT EXISTS org_members (
   org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  role TEXT NOT NULL CHECK(role IN ('owner', 'admin', 'member')),
+  role TEXT NOT NULL CHECK(role IN ('owner', 'admin', 'membership_admin', 'member', 'temporary_member')),
+  expires_at TIMESTAMPTZ,
   created_at TEXT NOT NULL,
   PRIMARY KEY (org_id, account_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_org_members_account ON org_members(account_id);
-
 CREATE TABLE IF NOT EXISTS org_subscriptions (
   id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
@@ -233,7 +257,8 @@ CREATE TABLE IF NOT EXISTS org_invites (
   org_id           TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   created_by       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   token_hash       TEXT NOT NULL UNIQUE,
-  role             TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member', 'admin')),
+  role             TEXT NOT NULL DEFAULT 'member' CHECK(role IN ('member', 'admin', 'temporary_member')),
+  duration_days    INTEGER,
   require_approval INTEGER NOT NULL DEFAULT 0,
   approved_by      TEXT,
   max_uses         INTEGER NOT NULL DEFAULT 0,
@@ -322,14 +347,18 @@ CREATE TABLE IF NOT EXISTS workspace_members (
 );
 
 CREATE TABLE IF NOT EXISTS workspace_invites (
-  token_hash       TEXT PRIMARY KEY,
-  workspace_id     TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-  role             TEXT NOT NULL CHECK(role IN ('editor', 'viewer')),
-  require_approval INTEGER NOT NULL DEFAULT 0,
-  expires_at       TEXT NOT NULL,
-  max_uses         INTEGER NOT NULL DEFAULT 0,
-  used_count       INTEGER NOT NULL DEFAULT 0,
-  created_at       TEXT NOT NULL
+  id                 TEXT NOT NULL UNIQUE DEFAULT md5(random()::text || clock_timestamp()::text),
+  token_hash         TEXT PRIMARY KEY,
+  workspace_id       TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  invited_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+  invited_by         TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+  role               TEXT NOT NULL CHECK(role IN ('editor', 'viewer', 'admin')),
+  require_approval   INTEGER NOT NULL DEFAULT 0,
+  expires_at         TEXT NOT NULL,
+  max_uses           INTEGER NOT NULL DEFAULT 0,
+  used_count         INTEGER NOT NULL DEFAULT 0,
+  revoked_at         TIMESTAMPTZ,
+  created_at         TEXT NOT NULL
 );
 
 -- Per-requester approval for require-approval workspace invites; mirrors
@@ -346,7 +375,8 @@ CREATE INDEX IF NOT EXISTS idx_workspace_join_requests_workspace ON workspace_jo
 
 CREATE TABLE IF NOT EXISTS sso_configs (
   id                      TEXT PRIMARY KEY,
-  workspace_id            TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  workspace_id            TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+  org_id                  TEXT REFERENCES organizations(id) ON DELETE CASCADE,
   protocol                TEXT NOT NULL CHECK(protocol IN ('saml', 'oidc')),
   slug                    TEXT NOT NULL UNIQUE,
   idp_entity_id           TEXT,
@@ -360,6 +390,26 @@ CREATE TABLE IF NOT EXISTS sso_configs (
   allowed_email_domains   TEXT,
   created_at              TEXT NOT NULL
 );
+
+-- Additive migration safety for existing databases (idempotent; also run by migrate-postgres.js).
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS image_jpeg BYTEA;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS image_updated_at TIMESTAMPTZ;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS image_jpeg BYTEA;
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS image_updated_at TIMESTAMPTZ;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS image_jpeg BYTEA;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS image_updated_at TIMESTAMPTZ;
+ALTER TABLE sso_configs ADD COLUMN IF NOT EXISTS org_id TEXT REFERENCES organizations(id) ON DELETE CASCADE;
+ALTER TABLE sso_configs ALTER COLUMN workspace_id DROP NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_sso_configs_org ON sso_configs(org_id);
+ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS id TEXT;
+ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS invited_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL;
+ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS invited_by TEXT REFERENCES accounts(id) ON DELETE SET NULL;
+ALTER TABLE workspace_invites ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
+UPDATE workspace_invites SET id = md5(random()::text || clock_timestamp()::text) WHERE id IS NULL;
+ALTER TABLE workspace_invites ALTER COLUMN id SET DEFAULT md5(random()::text || clock_timestamp()::text);
+ALTER TABLE workspace_invites ALTER COLUMN id SET NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workspace_invites_id ON workspace_invites(id);
+CREATE INDEX IF NOT EXISTS idx_workspace_invites_workspace ON workspace_invites(workspace_id);
 
 CREATE TABLE IF NOT EXISTS sso_oidc_states (
   state          TEXT PRIMARY KEY,
@@ -393,6 +443,7 @@ CREATE INDEX IF NOT EXISTS idx_credentials_account_id ON credentials(account_id)
 CREATE INDEX IF NOT EXISTS idx_compaction_locks_expires ON compaction_locks(expires_at);
 CREATE INDEX IF NOT EXISTS idx_sso_configs_slug ON sso_configs(slug);
 CREATE INDEX IF NOT EXISTS idx_sso_configs_workspace ON sso_configs(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_sso_configs_org ON sso_configs(org_id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_workspace ON audit_logs(workspace_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_account ON audit_logs(account_id_hash, created_at);
 CREATE INDEX IF NOT EXISTS idx_email_aliases_account ON email_aliases(account_id);
@@ -582,3 +633,120 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
 
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_due
   ON webhook_deliveries(next_attempt_at) WHERE status = 'pending';
+
+
+-- Phase 0 cross-instance admin policy: server-held non-secret settings scoped
+-- to an org or workspace, versioned for optimistic concurrency. `policy` is a
+-- JSONB document of allowlisted settings (see src/lib/policy.js), never note
+-- content, secrets, keys, or per-user data.
+CREATE TABLE IF NOT EXISTS scope_policies (
+  scope_type TEXT NOT NULL CHECK (scope_type IN ('org', 'workspace')),
+  scope_id   TEXT NOT NULL,
+  policy     JSONB NOT NULL DEFAULT '{}'::jsonb,
+  revision   INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (scope_type, scope_id)
+);
+
+-- Additive migrations for existing local databases (all idempotent).
+ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE org_members ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE org_invites ADD COLUMN IF NOT EXISTS duration_days INTEGER;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_members'::regclass
+      AND conname = 'org_members_role_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%temporary_member%'
+  ) THEN
+    ALTER TABLE org_members DROP CONSTRAINT org_members_role_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_members'::regclass
+      AND conname = 'org_members_role_check'
+  ) THEN
+    ALTER TABLE org_members ADD CONSTRAINT org_members_role_check
+      CHECK (role IN ('owner', 'admin', 'membership_admin', 'member', 'temporary_member'));
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_invites'::regclass
+      AND conname = 'org_invites_role_check'
+      AND pg_get_constraintdef(oid) NOT LIKE '%temporary_member%'
+  ) THEN
+    ALTER TABLE org_invites DROP CONSTRAINT org_invites_role_check;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'org_invites'::regclass
+      AND conname = 'org_invites_role_check'
+  ) THEN
+    ALTER TABLE org_invites ADD CONSTRAINT org_invites_role_check
+      CHECK (role IN ('member', 'admin', 'temporary_member'));
+  END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_org_members_expires ON org_members(expires_at) WHERE role = 'temporary_member';
+
+-- Scoped custom org admin roles (Enterprise). role_id in assignments is the
+-- custom role id or a virtual built-in id (builtin:<slug>), so no FK to roles.
+CREATE TABLE IF NOT EXISTS org_admin_roles (
+  id          TEXT PRIMARY KEY,
+  org_id      TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  permissions JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_org_admin_roles_org ON org_admin_roles(org_id);
+
+CREATE TABLE IF NOT EXISTS org_admin_role_assignments (
+  org_id     TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  role_id    TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (org_id, account_id, role_id)
+);
+CREATE INDEX IF NOT EXISTS idx_org_admin_role_assignments_account ON org_admin_role_assignments(account_id);
+
+-- SCIM 2.0 provisioning (Enterprise). Tokens are stored hashed.
+CREATE TABLE IF NOT EXISTS scim_tokens (
+  id           TEXT PRIMARY KEY,
+  org_id       TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name         TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_scim_tokens_org ON scim_tokens(org_id);
+
+CREATE TABLE IF NOT EXISTS scim_groups (
+  id           TEXT PRIMARY KEY,
+  org_id       TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  display_name TEXT NOT NULL,
+  external_id  TEXT,
+  workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
+  role         TEXT NOT NULL DEFAULT 'viewer' CHECK (role IN ('editor', 'viewer', 'admin')),
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_scim_groups_org ON scim_groups(org_id);
+CREATE INDEX IF NOT EXISTS idx_scim_groups_workspace ON scim_groups(workspace_id);
+
+CREATE TABLE IF NOT EXISTS scim_group_members (
+  group_id   TEXT NOT NULL REFERENCES scim_groups(id) ON DELETE CASCADE,
+  account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  PRIMARY KEY (group_id, account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_scim_group_members_account ON scim_group_members(account_id);
+
+-- SCIM deprovisioning is authoritative for that organization until SCIM
+-- reactivates the account. Personal/other-org access is not affected.
+CREATE TABLE IF NOT EXISTS scim_deprovisioned_users (
+  org_id           TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  account_id       TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  deprovisioned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  source           TEXT NOT NULL DEFAULT 'scim',
+  PRIMARY KEY (org_id, account_id)
+);

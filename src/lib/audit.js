@@ -1,6 +1,6 @@
 'use strict';
 
-const { AuditLog } = require('../models');
+const { AuditLog, Account } = require('../models');
 const mlkem = require('./mlkem');
 const { hashSessionId } = require('./crypto');
 
@@ -11,17 +11,33 @@ function getIpSubnet(req) {
   return parts.slice(0, 3).join('.');
 }
 
+function normalizeActorUsername(value) {
+  if (typeof value !== 'string') return null;
+  const username = value.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!username || username.length > 50 || /[\x00-\x1F\x7F]/.test(username)) return null;
+  return username;
+}
+
 function audit(req, action, meta = {}) {
   // Audit writes are off the critical path: defer so they never block the
   // request response (audit runs on every push/commit/login).
   const write = async () => {
     try {
-      const metadataSealed = Object.keys(meta).length > 0
-        ? await mlkem.encryptMetadata(JSON.stringify(meta))
+      // Sealed with the existing payload: usernames identify a human in the
+      // owner-only UI without exposing emails or adding a schema migration.
+      const actorId = req.userId || req.scimActorId || null;
+      const actor = actorId
+        ? await Account.findById(actorId, { username: 1 }).lean()
+        : null;
+      const actorUsername = normalizeActorUsername(actor?.username);
+      const sealedMeta = actorUsername ? { ...meta, actorUsername } : meta;
+      const metadataSealed = Object.keys(sealedMeta).length > 0
+        ? await mlkem.encryptMetadata(JSON.stringify(sealedMeta))
         : null;
 
       await AuditLog.create({
-        accountIdHash: hashSessionId(req.userId),
+        accountIdHash: hashSessionId(actorId || 'scim'),
         workspaceId: meta.workspaceId ?? null,
         action,
         metadataSealed,
@@ -36,4 +52,26 @@ function audit(req, action, meta = {}) {
   setImmediate(write);
 }
 
-module.exports = { audit, getIpSubnet };
+async function serializeAuditLog(log, onDecryptError) {
+  let meta = null;
+  if (log.metadataSealed) {
+    try {
+      const raw = await mlkem.decryptMetadata(log.metadataSealed);
+      meta = JSON.parse(raw);
+    } catch (err) {
+      onDecryptError?.(err);
+    }
+  }
+  const actorUsername = meta && typeof meta === 'object' && !Array.isArray(meta)
+    ? normalizeActorUsername(meta.actorUsername)
+    : null;
+  return {
+    ...log,
+    metadataSealed: undefined,
+    metadata: meta,
+    actorUsername,
+    actorName: actorUsername,
+  };
+}
+
+module.exports = { audit, getIpSubnet, serializeAuditLog, normalizeActorUsername };

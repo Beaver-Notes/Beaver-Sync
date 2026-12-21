@@ -4,6 +4,7 @@ const { z } = require('zod');
 const { query } = require('../db');
 const { NoteActivity, NoteInvitation } = require('../models');
 const { resolveNoteAccess } = require('../lib/note-access');
+const { enforceSsoForNote } = require('../lib/policy');
 
 // Count cap, not a TTL: the client keeps at most 200 local entries per note
 // (see `ACTIVITY_LOG_MAX_PER_NOTE` in the Rust client), so a count cap makes
@@ -55,6 +56,7 @@ async function activityRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, noteId)) return;
     if (!await requireCollaborator(noteId, req.userId)) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });
     }
@@ -73,6 +75,7 @@ async function activityRoutes(app) {
       return reply.status(400).send({ error: 'invalid_note_id', message: 'Invalid note ID format.' });
     }
 
+    if (!await enforceSsoForNote(req, reply, noteId)) return;
     const invite = await requireCollaborator(noteId, req.userId);
     if (!invite) {
       return reply.status(403).send({ error: 'forbidden', message: 'Not a collaborator on this note.' });

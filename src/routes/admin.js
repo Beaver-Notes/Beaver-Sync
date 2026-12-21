@@ -1,7 +1,9 @@
 'use strict';
 
 const { Workspace, WorkspaceMember, Device, Session, AuditLog, Account } = require('../models');
-const mlkem = require('../lib/mlkem');
+const { transaction } = require('../db/postgres');
+const { removeMemberKeyMaterial } = require('../repositories/workspaceKeys');
+const { serializeAuditLog } = require('../lib/audit');
 const { isEnterpriseMode } = require('../lib/license');
 const { resolvePlanForAccount } = require('../lib/plans');
 
@@ -47,6 +49,42 @@ async function requirePlanAndOwner(app, req, reply, workspaceId, minPlan = 'team
   }
 
   return { sub, ws };
+}
+
+// Enterprise audit gate shared by both audit surfaces: workspace-scoped callers
+// must be the workspace owner; an organisation owner may audit every workspace
+// in their own organisation. Plan resolves org-first either way.
+async function requireAuditAccess(app, req, reply, workspaceId) {
+  const ws = await Workspace.findById(workspaceId, { orgId: 1 }).lean();
+  if (!ws) {
+    return reply.status(404).send({ error: 'not_found', message: 'Workspace not found.' });
+  }
+
+  if (!isEnterpriseMode()) {
+    const { Subscription, OrgSubscription } = require('../models');
+    const sub = await Subscription.findOne({ accountId: req.userId }).lean();
+    const orgSub = ws.orgId ? await OrgSubscription.findOne({ orgId: ws.orgId }).lean() : null;
+    const plan = resolvePlanForAccount({ orgSub, sub });
+    if (plan !== 'enterprise') {
+      return reply.status(403).send({ error: 'forbidden', message: 'Audit logs require an Enterprise plan.' });
+    }
+  }
+
+  if (ws.orgId) {
+    const { OrgMember } = require('../models');
+    const orgOwner = await OrgMember.findOne({
+      orgId: ws.orgId,
+      accountId: req.userId,
+      role: 'owner',
+    }).lean();
+    if (orgOwner) return { ws };
+  }
+
+  const membership = await WorkspaceMember.findOne({ workspaceId, accountId: req.userId }).lean();
+  if (!membership || membership.role !== 'owner') {
+    return reply.status(403).send({ error: 'forbidden', message: 'Workspace owner access required.' });
+  }
+  return { ws };
 }
 
 async function adminRoutes(app) {
@@ -121,8 +159,16 @@ async function adminRoutes(app) {
       return reply.status(400).send({ error: 'self_removal', message: 'Owners cannot remove themselves.' });
     }
 
-    const result = await WorkspaceMember.deleteOne({ workspaceId, accountId: targetUserId });
-    if (result.deletedCount === 0) {
+    const removed = await transaction(async (client) => {
+      const result = await client.query(
+        'DELETE FROM workspace_members WHERE workspace_id = $1 AND account_id = $2',
+        [workspaceId, targetUserId]
+      );
+      if (result.rowCount === 0) return false;
+      await removeMemberKeyMaterial(client, workspaceId, targetUserId);
+      return true;
+    });
+    if (!removed) {
       return reply.status(404).send({ error: 'not_found', message: 'Member not found in this workspace.' });
     }
 
@@ -236,22 +282,8 @@ async function adminRoutes(app) {
     ...protect,
   }, async (req, reply) => {
     const workspaceId = req.params.id;
-
-    if (!isEnterpriseMode()) {
-      const { Subscription, OrgSubscription } = require('../models');
-      const sub = await Subscription.findOne({ accountId: req.userId }).lean();
-
-      const ws = await Workspace.findById(workspaceId, { orgId: 1 }).lean();
-      const orgSub = ws?.orgId ? await OrgSubscription.findOne({ orgId: ws.orgId }).lean() : null;
-      const isEnterprise = resolvePlanForAccount({ orgSub, sub }) === 'enterprise';
-
-      if (!isEnterprise) {
-        return reply.status(403).send({ error: 'forbidden', message: 'Audit logs require an Enterprise plan.' });
-      }
-    }
-
-    const ownerCheck = await requirePlanAndOwner(app, req, reply, workspaceId);
-    if (!ownerCheck) return;
+    const access = await requireAuditAccess(app, req, reply, workspaceId);
+    if (!access) return;
 
     const fromTs = parseInt(req.query.from, 10);
     const toTs = parseInt(req.query.to, 10);
@@ -263,7 +295,8 @@ async function adminRoutes(app) {
       if (Number.isFinite(toTs)) filter.createdAt.$lte = new Date(toTs);
     }
 
-    const limit = Math.min(parseInt(req.query.limit ?? '100', 10), 500);
+    const requestedLimit = parseInt(req.query.limit ?? '100', 10);
+    const limit = Math.min(Number.isFinite(requestedLimit) && requestedLimit > 0 ? requestedLimit : 100, 500);
 
     const logs = await AuditLog
       .find(filter)
@@ -271,18 +304,9 @@ async function adminRoutes(app) {
       .limit(limit)
       .lean();
 
-    const result = await Promise.all(logs.map(async (log) => {
-      let meta = null;
-      if (log.metadataSealed) {
-        try {
-          const raw = await mlkem.decryptMetadata(log.metadataSealed);
-          meta = JSON.parse(raw);
-        } catch (err) {
-          console.warn('[admin] failed to decrypt audit metadata:', err?.message);
-        }
-      }
-      return { ...log, metadataSealed: undefined, metadata: meta };
-    }));
+    const result = await Promise.all(logs.map((log) => serializeAuditLog(log, (err) => {
+      console.warn('[admin] failed to decrypt audit metadata:', err?.message);
+    })));
 
     return reply.send({ workspaceId, logs: result });
   });
@@ -290,3 +314,4 @@ async function adminRoutes(app) {
 
 module.exports = adminRoutes;
 module.exports.requirePlanAndOwner = requirePlanAndOwner;
+module.exports.requireAuditAccess = requireAuditAccess;
