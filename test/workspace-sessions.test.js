@@ -14,7 +14,7 @@ process.env.LEGACY_AUTH_ENABLED = 'true';
 const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
-const { Account, Session, Workspace, WorkspaceMember, Subscription, Organization, OrgMember } = require('../src/models');
+const { Account, Session, RefreshToken, Workspace, WorkspaceMember, Subscription, Organization, OrgMember } = require('../src/models');
 const { hashSessionId } = require('../src/lib/crypto');
 const mlkem = require('../src/lib/mlkem');
 
@@ -65,6 +65,21 @@ async function makeSession(userId, workspaceId) {
     revoked: false,
   });
   return { rawId, idHash };
+}
+
+async function makeRefreshToken(userId, workspaceId) {
+  const idHash = crypto.randomBytes(32).toString('hex');
+  const now = new Date();
+  await RefreshToken.create({
+    idHash,
+    accountId: userId,
+    workspaceId: workspaceId ?? null,
+    deviceLabel: 'Test Device',
+    expiresAt: new Date(now.getTime() + 3600_000).toISOString(),
+    createdAt: now.toISOString(),
+    revoked: 0,
+  });
+  return { idHash };
 }
 
 test('removing a workspace member drops membership without revoking any session', async (t) => {
@@ -267,6 +282,12 @@ test('removing a member from an organization revokes only that org\'s sessions',
     ownerId: member.id,
     createdAt: new Date(),
   });
+  // A session/token bound to a workspace outside the target org must survive,
+  // alongside the account-wide (workspace_id NULL) ones.
+  const personalWorkspaceSession = await makeSession(member.id, personal.id);
+  const orgRefresh = await makeRefreshToken(member.id, workspace.id);
+  const personalRefresh = await makeRefreshToken(member.id, personal.id);
+  const accountRefresh = await makeRefreshToken(member.id, null);
   const now = new Date().toISOString();
   for (const [workspaceId, noteId] of [[workspace.id, 'note-org-remove'], [personal.id, 'note-personal-remove']]) {
     await query(
@@ -304,6 +325,11 @@ test('removing a member from an organization revokes only that org\'s sessions',
   assert.equal(orgAfter.revoked, 1, 'org removal must revoke sessions tied to that org\'s workspaces');
   const personalAfter = await Session.findOne({ idHash: personalSession.idHash }).lean();
   assert.equal(personalAfter.revoked, 0, 'org removal must not log the account out of unrelated workspaces');
+  const personalWorkspaceAfter = await Session.findOne({ idHash: personalWorkspaceSession.idHash }).lean();
+  assert.equal(personalWorkspaceAfter.revoked, 0, 'a session bound to another workspace must survive');
+  assert.equal((await RefreshToken.findOne({ idHash: orgRefresh.idHash }).lean()).revoked, 1, 'org-scoped refresh tokens are revoked');
+  assert.equal((await RefreshToken.findOne({ idHash: personalRefresh.idHash }).lean()).revoked, 0, 'other-workspace refresh tokens stay valid');
+  assert.equal((await RefreshToken.findOne({ idHash: accountRefresh.idHash }).lean()).revoked, 0, 'account-wide refresh tokens stay valid');
   const { rows: remainingKeys } = await query('SELECT note_id FROM note_keys WHERE user_id = $1', [member.id]);
   assert.deepEqual(remainingKeys.map((r) => r.note_id), ['note-personal-remove'], 'org note-key envelopes are removed, personal ones stay');
 });
