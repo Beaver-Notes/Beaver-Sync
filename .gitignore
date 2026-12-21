@@ -13,6 +13,9 @@ backups/*.dump
 # Email preview output
 .email-preview/
 
+# Local test infrastructure and secrets - NEVER commit
+.duo/
+
 # Local planning docs - NEVER commit
 docs/plans/
 # Audit notes (server readiness tracker/changelog) - NEVER commit

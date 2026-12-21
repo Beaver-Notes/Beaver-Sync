@@ -26,7 +26,6 @@
     "@node-saml/node-saml": "^5.1.0",
     "@sentry/node": "^10.63.0",
     "@simplewebauthn/server": "^10.0.0",
-    "archiver": "^8.0.0",
     "bcrypt": "^5.1.1",
     "dotenv": "^16.4.5",
     "fastify": "^5",
