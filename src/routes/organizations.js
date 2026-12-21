@@ -396,6 +396,15 @@ async function organizationRoutes(app) {
         await client.query('UPDATE workspaces SET is_default = FALSE WHERE id = $1', [workspaceId]);
         // Drop every non-owner grant + wrapped key; owners (at least one) stay.
         await client.query(
+          `DELETE FROM workspace_key_requests
+            WHERE workspace_id = $1
+              AND account_id IN (
+                SELECT account_id FROM workspace_members
+                 WHERE workspace_id = $1 AND role <> 'owner'
+              )`,
+          [workspaceId]
+        );
+        await client.query(
           `DELETE FROM workspace_keys
             WHERE workspace_id = $1
               AND user_id IN (SELECT account_id FROM workspace_members WHERE workspace_id = $1 AND role <> 'owner')`,

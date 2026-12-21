@@ -178,6 +178,18 @@ END $$`);
     try {
       await query('ALTER TABLE workspaces ADD COLUMN IF NOT EXISTS key_rotation_needed BOOLEAN NOT NULL DEFAULT FALSE');
     } catch {}
+    // Workspace key request queue: a member without an envelope asks a holder
+    // to wrap one. Metadata only; the server never stores key material here.
+    try {
+      await query(`CREATE TABLE IF NOT EXISTS workspace_key_requests (
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        device_id    TEXT NOT NULL DEFAULT 'default',
+        requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, account_id, device_id)
+      )`);
+    } catch {}
+    try { await query('CREATE INDEX IF NOT EXISTS idx_workspace_key_requests_workspace ON workspace_key_requests(workspace_id, requested_at)'); } catch {}
     // Invitations carry the owning workspace so shared-with-me can resolve a note
     // before its first push. Nullable, and SET NULL rather than CASCADE so
     // deleting a workspace cannot silently delete a live share.

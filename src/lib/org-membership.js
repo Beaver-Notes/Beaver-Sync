@@ -150,6 +150,12 @@ async function revokeOrgAccessForAccount(client, accountId, orgId) {
     [accountId, orgId]
   );
   await client.query('DELETE FROM org_keys WHERE org_id = $1 AND user_id = $2', [orgId, accountId]);
+  await client.query(
+    `DELETE FROM workspace_key_requests
+      WHERE account_id = $1
+        AND workspace_id IN (SELECT id FROM workspaces WHERE org_id = $2)`,
+    [accountId, orgId]
+  );
   await client.query('DELETE FROM org_members WHERE org_id = $1 AND account_id = $2', [orgId, accountId]);
   await client.query('DELETE FROM org_admin_role_assignments WHERE org_id = $1 AND account_id = $2', [orgId, accountId]);
 

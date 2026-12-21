@@ -227,6 +227,20 @@ CREATE INDEX IF NOT EXISTS idx_key_distribution_requests_user ON key_distributio
 CREATE INDEX IF NOT EXISTS idx_workspace_keys_user ON workspace_keys(user_id);
 CREATE INDEX IF NOT EXISTS idx_org_keys_user ON org_keys(user_id);
 
+-- A member who joined without a workspace-key envelope asks a key holder to
+-- wrap one for them. Only who / which device / when is stored: the server never
+-- holds key material here (the holder fulfils it through POST /:id/keys).
+CREATE TABLE IF NOT EXISTS workspace_key_requests (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  account_id   TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  device_id    TEXT NOT NULL DEFAULT 'default',
+  requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (workspace_id, account_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_workspace_key_requests_workspace
+  ON workspace_key_requests(workspace_id, requested_at);
+
 CREATE TABLE IF NOT EXISTS org_members (
   org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,

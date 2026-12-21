@@ -16,6 +16,7 @@ const { workspaceInviteUrl } = require('../lib/invite-links');
 const { findAccountByUsername } = require('../repositories/account');
 const { addRecipientsIfAbsent, listEnvelopes, orderEnvelopes, selectScalarEnvelope, removeMemberKeyMaterial, rotateWorkspaceKey } = require('../repositories/workspaceKeys');
 const { wrapForRecipient, validatePublicKey } = require('../lib/recipient-wrap');
+const { DEVICE_ID_PATTERN } = require('../lib/patterns');
 const { emailVerificationFields } = require('../lib/email-verification');
 const { query, transaction } = require('../db/postgres');
 const { ensurePersonalWorkspace } = require('../lib/account-workspace-lifecycle');
@@ -95,6 +96,26 @@ async function workspaceRoutes(app) {
   await app.register(require('../middleware/auth'));
 
   const protect = { preHandler: [app.authenticate] };
+
+  // A key request is only actionable by a member who can actually wrap the
+  // key: a writable role AND an existing envelope of their own.
+  async function requireKeyHolder(req, reply, workspaceId) {
+    try {
+      await requireMember(app, req.userId, workspaceId, new Set(['owner', 'admin', 'editor']));
+    } catch (err) {
+      reply.status(err.statusCode).send({ error: err.code, message: err.message });
+      return false;
+    }
+    const envelopes = await listEnvelopes(workspaceId);
+    if (!envelopes.some((e) => e.user_id === req.userId)) {
+      reply.status(403).send({
+        error: 'forbidden',
+        message: 'Only a member who holds the workspace key can manage key requests.',
+      });
+      return false;
+    }
+    return true;
+  }
 
   app.post('/', {
     ...rateLimit,
@@ -1487,10 +1508,103 @@ async function workspaceRoutes(app) {
     // the first accepted envelope wins.
     const stored = await addRecipientsIfAbsent(workspaceId, recipients);
 
+    // A request for a pair that now holds an envelope is fulfilled.
+    for (const r of recipients) {
+      await query(
+        'DELETE FROM workspace_key_requests WHERE workspace_id = $1 AND account_id = $2 AND device_id = $3',
+        [workspaceId, r.userId, r.deviceId || 'default']
+      );
+    }
+
     app.log.info({ workspaceId, targetUserIds: targetIds, byUser: req.userId, stored }, 'Workspace keys provisioned');
     audit(req, 'workspace_key_provisioned', { workspaceId, targetUserIds: targetIds });
 
     return reply.status(201).send({ provisioned: true, stored, existing: stored < recipients.length });
+  });
+
+  // A member without an envelope asks a key holder to wrap one for a device.
+  // Metadata only: the server stores who / which device / when, never key
+  // material. Any member may ask (a viewer needs the key to read too).
+  app.post('/:id/key-requests', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    try {
+      await requireMember(app, req.userId, workspaceId);
+    } catch (err) {
+      return reply.status(err.statusCode).send({ error: err.code, message: err.message });
+    }
+
+    const body = req.body ?? {};
+    const deviceId = body.deviceId ?? req.sessionDeviceId ?? 'default';
+    if (typeof deviceId !== 'string' || !DEVICE_ID_PATTERN.test(deviceId)) {
+      return reply.status(400).send({ error: 'validation_error', message: 'Invalid device ID.' });
+    }
+
+    // A device that already holds an envelope (or an account-level legacy one
+    // usable by any device) has nothing to ask for.
+    const { rows: held } = await query(
+      `SELECT 1 FROM workspace_keys
+        WHERE workspace_id = $1 AND user_id = $2 AND (device_id = $3 OR device_id IS NULL)
+        LIMIT 1`,
+      [workspaceId, req.userId, deviceId]
+    );
+    if (held.length > 0) {
+      return reply.send({ requested: false, alreadyHasKey: true });
+    }
+
+    await query(
+      `INSERT INTO workspace_key_requests (workspace_id, account_id, device_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (workspace_id, account_id, device_id) DO NOTHING`,
+      [workspaceId, req.userId, deviceId]
+    );
+    return reply.send({ requested: true, deviceId });
+  });
+
+  // Key holders see who is waiting, oldest first. Usernames only: never emails
+  // or key material.
+  app.get('/:id/key-requests', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    if (!await requireKeyHolder(req, reply, workspaceId)) return;
+
+    const { rows } = await query(
+      `SELECT r.account_id, r.device_id, r.requested_at, a.username
+         FROM workspace_key_requests r
+         JOIN accounts a ON a.id = r.account_id
+        WHERE r.workspace_id = $1
+        ORDER BY r.requested_at ASC, r.account_id ASC, r.device_id ASC`,
+      [workspaceId]
+    );
+    return reply.send({
+      requests: rows.map((r) => ({
+        accountId: r.account_id,
+        deviceId: r.device_id,
+        username: r.username ?? null,
+        requestedAt: r.requested_at,
+      })),
+    });
+  });
+
+  app.delete('/:id/key-requests/:accountId/:deviceId', {
+    ...rateLimit,
+    ...protect,
+  }, async (req, reply) => {
+    const workspaceId = req.params.id;
+    if (!await requireKeyHolder(req, reply, workspaceId)) return;
+
+    const { rowCount } = await query(
+      'DELETE FROM workspace_key_requests WHERE workspace_id = $1 AND account_id = $2 AND device_id = $3',
+      [workspaceId, req.params.accountId, req.params.deviceId]
+    );
+    if (rowCount === 0) {
+      return reply.status(404).send({ error: 'not_found', message: 'Key request not found.' });
+    }
+    return reply.send({ deleted: true });
   });
 
   // Client-driven workspace-key rotation after a member was removed. The

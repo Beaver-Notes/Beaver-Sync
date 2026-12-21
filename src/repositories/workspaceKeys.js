@@ -54,6 +54,11 @@ async function removeMemberKeyMaterial(client, workspaceId, accountId) {
     'DELETE FROM workspace_keys WHERE workspace_id = $1 AND user_id = $2',
     [workspaceId, accountId]
   );
+  // A removed member has no key left to request, so their queued asks go too.
+  await client.query(
+    'DELETE FROM workspace_key_requests WHERE workspace_id = $1 AND account_id = $2',
+    [workspaceId, accountId]
+  );
   // A note's workspace is durable through sync rows or an invitation that
   // already carries workspace_id. Union both so a shared note that has not
   // been pushed yet is still swept.
@@ -116,6 +121,9 @@ async function rotateWorkspaceKey({ workspaceId, recipients, nameEncrypted, vaul
 
     const generation = current + 1;
     await client.query('DELETE FROM workspace_keys WHERE workspace_id = $1', [workspaceId]);
+    // Every member is re-wrapped under the new key by this rotation, so no
+    // pending request survives it (a stale one would ask for an old key).
+    await client.query('DELETE FROM workspace_key_requests WHERE workspace_id = $1', [workspaceId]);
     for (const r of recipients) {
       await client.query(
         `INSERT INTO workspace_keys (workspace_id, user_id, device_id, wrapped_key, generation, created_at)

@@ -525,6 +525,7 @@ async function removeWorkspaceAccess(client, workspaceId, accountIds) {
       [workspaceId, accountId]
     );
     if (existing.rowCount === 0 || existing.rows[0].role === 'owner') continue;
+    await client.query('DELETE FROM workspace_key_requests WHERE workspace_id = $1 AND account_id = $2', [workspaceId, accountId]);
     await client.query('DELETE FROM workspace_keys WHERE workspace_id = $1 AND user_id = $2', [workspaceId, accountId]);
     await client.query('DELETE FROM workspace_members WHERE workspace_id = $1 AND account_id = $2', [workspaceId, accountId]);
     // SCIM group change removed a member: a key-holder client must rotate.

@@ -69,7 +69,7 @@ const TABLES = [
   'yjs_doc_updates', 'sync_document_state', 'sync_workspace_state',
   'note_comments', 'note_activity', 'note_join_requests', 'note_invite_links', 'note_invitations', 'note_keys',
   'vault_key_params', 'vault_proof_challenges', 'account_vault_key_params',
-  'workspace_join_requests', 'workspace_members', 'workspace_invites', 'workspace_keys',
+  'workspace_join_requests', 'workspace_key_requests', 'workspace_members', 'workspace_invites', 'workspace_keys',
   'compaction_locks', 'subscriptions', 'commits', 'sessions', 'ws_tickets', 'mfa_challenges',
   'devices', 'credentials', 'webauthn_challenges',
   'email_aliases', 'audit_logs', 'sso_oidc_states', 'sso_configs',
