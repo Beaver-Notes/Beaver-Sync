@@ -855,3 +855,55 @@ test('a note whose id ends in a chunk-slot suffix binds literally once it has ro
     { noteId: slot, reason: 'workspace_bound_elsewhere', workspaceId: 'workspace-1' },
   ]);
 });
+
+// Database row documents travel the same note-id paths as notes (durable push,
+// pull, ws-ticket, relay room). They are ids like `db-rows-<nanoid>`: 18+ chars,
+// `[A-Za-z0-9_-]` only, no `:`. They belong to the workspace that owns the
+// database, so workspace role governs them exactly like a note.
+const ROW_DOC = 'db-rows-ModI4fP9YS';
+
+test('database row docs sync under workspace role: editor allowed, viewer and outsider denied', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const base = Date.now() - 60_000;
+  const pushFor = (noteId) => ({
+    workspaceId: 'workspace-1',
+    notes: [{ noteId, updates: [slotUpdate(noteId, base)] }],
+  });
+
+  await seedAccount('row-editor');
+  await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', ['workspace-1', 'row-editor', 'editor', now]);
+  await query('INSERT INTO subscriptions (id, account_id, plan, status, storage_quota_bytes, storage_used_bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)', ['row-editor-sub', 'row-editor', 'pro', 'active', 1000000, 0, now]);
+  const editor = await createSession('row-editor', { headers: {} });
+  const pushed = await request(app, editor, '/yjs/push-batch', pushFor(ROW_DOC));
+  assert.equal(pushed.statusCode, 201, pushed.body);
+  assert.equal(pushed.json().accepted, 1, 'a row doc id must not be rejected as malformed');
+
+  const pulled = await request(app, editor, '/yjs/pull-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: ROW_DOC, checkpoint: null, limit: 10 }],
+  });
+  assert.equal(pulled.statusCode, 200);
+  assert.equal(pulled.json().notes[ROW_DOC].updates.length, 1);
+
+  const ticket = await app.inject({
+    method: 'POST',
+    url: '/auth/ws-ticket',
+    headers: { authorization: `Bearer ${editor}`, 'content-type': 'application/json' },
+    payload: { workspaceId: 'workspace-1', noteId: ROW_DOC },
+  });
+  assert.equal(ticket.statusCode, 200, ticket.body);
+
+  await seedAccount('row-viewer');
+  await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', ['workspace-1', 'row-viewer', 'viewer', now]);
+  const viewer = await createSession('row-viewer', { headers: {} });
+  const viewerPush = await request(app, viewer, '/yjs/push-batch', pushFor(`${ROW_DOC}-viewer`));
+  assert.equal(viewerPush.statusCode, 403);
+  assert.equal(viewerPush.json().error, 'workspace_write_forbidden');
+
+  await seedAccount('row-outsider');
+  const outsider = await createSession('row-outsider', { headers: {} });
+  const outsiderPush = await request(app, outsider, '/yjs/push-batch', pushFor(`${ROW_DOC}-outsider`));
+  assert.equal(outsiderPush.statusCode, 403);
+  assert.equal(outsiderPush.json().error, 'not_workspace_member');
+});

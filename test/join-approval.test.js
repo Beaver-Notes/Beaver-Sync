@@ -9,6 +9,7 @@ process.env.SESSION_HMAC_KEY = 'test-session-hmac-key-at-least-32-characters-lon
 process.env.EMAIL_HMAC_KEY = 'test-email-hmac-key-at-least-32-characters-long';
 process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.ENTERPRISE_MODE = 'false';
+process.env.INVITE_URL_BASE = 'https://invite.test';
 
 const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
@@ -233,6 +234,11 @@ test('workspace link request is pending until an owner approves; non-approver ge
   });
   assert.equal(create.statusCode, 201, create.body);
   const token = create.json().token;
+  assert.equal(create.json().inviteUrl, `https://invite.test/join-ws/${token}`);
+
+  const relay = await app.inject({ method: 'GET', url: `/join-ws/${token}` });
+  assert.equal(relay.statusCode, 200, relay.body);
+  assert.match(relay.body, new RegExp(`beaver-notes://join-ws/${token}`));
 
   const pending = await inject(app, wsJoiner, 'POST', `/workspaces/join/${token}`);
   assert.equal(pending.statusCode, 202, pending.body);

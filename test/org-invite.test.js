@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 
 process.env.NODE_ENV = 'test';
 process.env.COOKIE_SECRET = 'test-cookie-secret-at-least-32-chars-long';
@@ -72,17 +73,35 @@ test('admin creates an invite that returns a raw token and grants membership on 
   assert.equal(created.role, 'member');
   assert.equal(created.requireApproval, false);
   assert.equal(created.maxUses, 0);
+  assert.ok(created.invite && created.invite.id === created.id);
+  assert.equal(created.invite.role, 'member');
+  assert.equal(created.invite.status, 'active');
+  assert.ok(!create.body.includes('tokenHash'));
+  assert.ok(!create.body.includes('createdBy'));
 
   const list = await inject(app, ownerSession, 'GET', '/organizations/org-invite-1/invite');
   assert.equal(list.statusCode, 200);
   assert.equal(list.json().invites.length, 1);
-  assert.ok(list.json().invites[0].id);
+  const listedInvite = list.json().invites[0];
+  assert.ok(listedInvite.id);
+  assert.deepEqual(Object.keys(listedInvite).sort(), [
+    'createdAt', 'expiresAt', 'id', 'maxUses', 'requireApproval', 'role', 'status', 'usedCount',
+  ]);
+  assert.equal(listedInvite.role, 'member');
+  assert.equal(listedInvite.status, 'active');
+  for (const secret of [created.token, 'tokenHash', 'createdBy', 'approvedBy', 'inv-created-by']) {
+    assert.ok(!list.body.includes(secret), `list must not include ${secret}`);
+  }
 
   const join = await inject(app, joinerSession, 'POST', `/organizations/join/${created.token}`);
   assert.equal(join.statusCode, 201);
   assert.deepEqual(join.json(), { orgId: 'org-invite-1', role: 'member' });
   const membership = (await query('SELECT role FROM org_members WHERE org_id = $1 AND account_id = $2', ['org-invite-1', 'inv-joiner'])).rows[0];
   assert.equal(membership.role, 'member');
+
+  // Plain members cannot list invite metadata; only org owner/admin can.
+  const memberList = await inject(app, joinerSession, 'GET', '/organizations/org-invite-1/invite');
+  assert.equal(memberList.statusCode, 403, memberList.body);
 
   const duplicate = await inject(app, joinerSession, 'POST', `/organizations/join/${created.token}`);
   assert.equal(duplicate.statusCode, 409);
@@ -186,6 +205,25 @@ test('revoked invites are rejected with 404 on join', async (t) => {
   assert.equal(join.json().error, 'invite_not_found');
 });
 
+test('revoking an invite by its listed id works for the organisation admin UI', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const ownerSession = await createSession('inv-owner', { headers: {} });
+  const joinerSession = await createSession('inv-joiner', { headers: {} });
+
+  const create = await inject(app, ownerSession, 'POST', '/organizations/org-invite-1/invite', { role: 'member' });
+  assert.equal(create.statusCode, 201);
+  const { token, id } = create.json();
+
+  const revoke = await inject(app, ownerSession, 'DELETE', `/organizations/org-invite-1/invite/${id}`);
+  assert.equal(revoke.statusCode, 200);
+  assert.deepEqual(revoke.json(), { revoked: true });
+
+  const join = await inject(app, joinerSession, 'POST', `/organizations/join/${token}`);
+  assert.equal(join.statusCode, 404);
+  assert.equal(join.json().error, 'invite_not_found');
+});
+
 test('public-keys returns only collaborators with keypairs and 403s for outsiders', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
@@ -241,4 +279,85 @@ test('a free account cannot join a team org through an invite link', async (t) =
 
   const { rows } = await query('SELECT 1 FROM org_members WHERE org_id=$1 AND account_id=$2', ['org-invite-2', 'inv-free-joiner']);
   assert.equal(rows.length, 0, 'no membership row may be left behind by a refused join');
+});
+
+test('org invite join adds membership to the default org workspace and resolves the org plan for it', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+
+  const orgId = `org-ws-${crypto.randomBytes(4).toString('hex')}`;
+  const defaultWs = `ws-default-${crypto.randomBytes(4).toString('hex')}`;
+  const laterWs = `ws-later-${crypto.randomBytes(4).toString('hex')}`;
+  const joinerId = `inv-ws-joiner-${crypto.randomBytes(4).toString('hex')}`;
+  await seedAccount(joinerId, PUBKEY);
+  await seedPaid(joinerId, 'pro');
+  await query('INSERT INTO organizations (id, name_encrypted, slug, created_at) VALUES ($1,$2,$3,$4)', [orgId, 'org-name', `slug-${orgId}`, now]);
+  await query("INSERT INTO org_members (org_id, account_id, role, created_at) VALUES ($1,$2,'owner',$3)", [orgId, 'inv-owner', now]);
+  await query("INSERT INTO org_subscriptions (id, org_id, plan, status, seats, created_at) VALUES ($1,$2,'team','active',5,$3)", [`sub-${orgId}`, orgId, now]);
+  const earlier = new Date(Date.parse(now) - 1000).toISOString();
+  await query('INSERT INTO workspaces (id, name_encrypted, owner_id, org_id, is_default, created_at) VALUES ($1,$2,$3,$4,TRUE,$5)', [defaultWs, '', 'inv-owner', orgId, earlier]);
+  await query('INSERT INTO workspaces (id, name_encrypted, owner_id, org_id, is_default, created_at) VALUES ($1,$2,$3,$4,FALSE,$5)', [laterWs, '', 'inv-owner', orgId, now]);
+  for (const ws of [defaultWs, laterWs]) {
+    await query("INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,'owner',$3)", [ws, 'inv-owner', now]);
+  }
+
+  const ownerSession = await createSession('inv-owner', { headers: {} });
+  const joinerSession = await createSession(joinerId, { headers: {} });
+  const create = await inject(app, ownerSession, 'POST', `/organizations/${orgId}/invite`, { role: 'member' });
+  assert.equal(create.statusCode, 201, create.body);
+  const { token } = create.json();
+
+  const join = await inject(app, joinerSession, 'POST', `/organizations/join/${token}`);
+  assert.equal(join.statusCode, 201, join.body);
+  assert.deepEqual(join.json(), { orgId, role: 'member' });
+
+  const orgRole = (await query('SELECT role FROM org_members WHERE org_id=$1 AND account_id=$2', [orgId, joinerId])).rows[0].role;
+  assert.equal(orgRole, 'member');
+  const wsRole = (await query('SELECT role FROM workspace_members WHERE workspace_id=$1 AND account_id=$2', [defaultWs, joinerId])).rows[0]?.role;
+  assert.equal(wsRole, 'editor', 'joiner becomes editor of the default org workspace');
+  const laterCount = (await query('SELECT COUNT(*)::int AS c FROM workspace_members WHERE workspace_id=$1 AND account_id=$2', [laterWs, joinerId])).rows[0].c;
+  assert.equal(laterCount, 0, 'only the default org workspace is auto-joined');
+  const envelopes = (await query('SELECT COUNT(*)::int AS c FROM workspace_keys WHERE user_id=$1', [joinerId])).rows[0].c;
+  assert.equal(envelopes, 0, 'join must not invent workspace key envelopes');
+
+  const plans = await inject(app, joinerSession, 'GET', `/plans?workspaceId=${defaultWs}`);
+  assert.equal(plans.statusCode, 200, plans.body);
+  assert.equal(plans.json().plan, 'team', 'org-owned workspace plan resolves the org subscription');
+  assert.equal(plans.json().seats, 5);
+});
+
+
+test('deleting a zero-workspace org removes org_keys and scope_policies in the same transaction', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const ownerSession = await createSession('inv-owner', { headers: {} });
+  const orgId = `org-delete-${crypto.randomUUID().slice(0, 8)}`;
+  await query('INSERT INTO organizations (id, name_encrypted, slug, created_at) VALUES ($1,$2,$3,$4)',
+    [orgId, 'org-name', `slug-${orgId}`, now]);
+  await query("INSERT INTO org_members (org_id, account_id, role, created_at) VALUES ($1,$2,'owner',$3)",
+    [orgId, 'inv-owner', now]);
+  await query('INSERT INTO org_keys (org_id, user_id, wrapped_key, created_at) VALUES ($1,$2,$3,$4)',
+    [orgId, 'inv-owner', 'ORG-KEY-WRAPPED', now]);
+  await query(
+    `INSERT INTO scope_policies (scope_type, scope_id, policy, revision, updated_by, updated_at)
+     VALUES ('org', $1, $2::jsonb, 1, 'test', NOW())`,
+    [orgId, JSON.stringify({ values: { 'security.allowExport': false }, locked: [] })]
+  );
+
+  const blockedWorld = await query('INSERT INTO workspaces (id, name_encrypted, owner_id, org_id, created_at) VALUES ($1,$2,$3,$4,$5)',
+    [`ws-block-${orgId}`, '', 'inv-owner', orgId, now]).catch(() => null);
+  assert.ok(blockedWorld, 'seed workspace for guard check');
+  const blocked = await inject(app, ownerSession, 'DELETE', `/organizations/${orgId}`);
+  assert.equal(blocked.statusCode, 400, blocked.body);
+  assert.equal((await query('SELECT COUNT(*)::int AS c FROM org_keys WHERE org_id=$1', [orgId])).rows[0].c, 1);
+  assert.equal((await query("SELECT COUNT(*)::int AS c FROM scope_policies WHERE scope_type='org' AND scope_id=$1", [orgId])).rows[0].c, 1);
+  await query('DELETE FROM workspaces WHERE org_id=$1', [orgId]);
+
+  const res = await inject(app, ownerSession, 'DELETE', `/organizations/${orgId}`);
+  assert.equal(res.statusCode, 200, res.body);
+  assert.deepEqual(res.json(), { deleted: true });
+  assert.equal((await query('SELECT COUNT(*)::int AS c FROM organizations WHERE id=$1', [orgId])).rows[0].c, 0);
+  assert.equal((await query('SELECT COUNT(*)::int AS c FROM org_members WHERE org_id=$1', [orgId])).rows[0].c, 0);
+  assert.equal((await query('SELECT COUNT(*)::int AS c FROM org_keys WHERE org_id=$1', [orgId])).rows[0].c, 0);
+  assert.equal((await query("SELECT COUNT(*)::int AS c FROM scope_policies WHERE scope_type='org' AND scope_id=$1", [orgId])).rows[0].c, 0);
 });

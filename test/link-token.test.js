@@ -10,6 +10,7 @@ process.env.SESSION_HMAC_KEY = 'test-session-hmac-key-at-least-32-characters-lon
 process.env.EMAIL_HMAC_KEY = 'test-email-hmac-key-at-least-32-characters-long';
 process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.ENTERPRISE_MODE = 'false';
+process.env.INVITE_URL_BASE = 'https://invite.test';
 
 // Invite-link tokens are derived from the link id under this secret, so
 // GET /links/:noteId can re-show a share URL it never stored in the clear.
@@ -78,12 +79,25 @@ test('GET recomputes the invite token so a share URL survives a restart', async 
   assert.equal(create.statusCode, 201, create.body);
   const created = create.json();
   assert.equal(created.token, derive(created.id), 'token derives from the link id');
+  assert.equal(created.inviteUrl, `https://invite.test/join/${created.token}`);
 
   const listed = await inject(app, owner, 'GET', `/collaboration/links/${NOTE_ID}`);
   assert.equal(listed.statusCode, 200, listed.body);
   const row = listed.json().links.find((l) => l.id === created.id);
   assert.ok(row, 'link row listed');
   assert.equal(row.token, derive(created.id), 'GET hands the URL back without having stored it');
+  assert.equal(row.inviteUrl, `https://invite.test/join/${row.token}`);
+
+  const relay = await app.inject({ method: 'GET', url: `/join/${created.token}` });
+  assert.equal(relay.statusCode, 200, relay.body);
+  assert.match(relay.headers['content-type'], /^text\/html/);
+  assert.match(relay.body, new RegExp(`beaver-notes://join/${created.token}`));
+  assert.match(relay.body, /Open Beaver Notes/);
+  const wsRelay = await app.inject({ method: 'GET', url: `/join-ws/${created.token}` });
+  assert.equal(wsRelay.statusCode, 200, wsRelay.body);
+  assert.match(wsRelay.body, new RegExp(`beaver-notes://join-ws/${created.token}`));
+  const invalidRelay = await app.inject({ method: 'GET', url: '/join/short' });
+  assert.equal(invalidRelay.statusCode, 400, invalidRelay.body);
   assert.equal(
     crypto.createHash('sha256').update(row.token).digest('hex'),
     row.tokenHash,

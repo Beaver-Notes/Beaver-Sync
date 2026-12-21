@@ -74,9 +74,13 @@ const TABLES = [
   'devices', 'credentials', 'webauthn_challenges',
   'email_aliases', 'audit_logs', 'sso_oidc_states', 'sso_configs',
   'asset_reservations',
+  'scope_policies',
+  'scim_deprovisioned_users', 'scim_group_members', 'scim_groups', 'scim_tokens',
+  'org_admin_role_assignments', 'org_admin_roles',
   'workspaces',
   'org_keys', 'org_subscriptions', 'org_join_requests', 'org_invites', 'org_members',
   'organizations',
+  'account_deletions',
   'accounts',
 ];
 

@@ -183,6 +183,39 @@ test('workspace audit logs require an enterprise plan', async (t) => {
   assert.equal(res.json().error, 'forbidden');
 });
 
+test('team workspace creation resolves the sole organisation when orgId is omitted', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const account = await register('free');
+  const orgId = `org-solo-${crypto.randomBytes(4).toString('hex')}`;
+  await seedOrg(orgId, account.id, 'team');
+
+  const res = await workspaceInject(app, account, {
+    nameEncrypted: 'e',
+    recipients: [{ userId: account.id, wrappedKey: 'w' }],
+  });
+  assert.equal(res.statusCode, 201, res.body);
+  assert.equal(res.json().orgId, orgId);
+  const row = await models.Workspace.findById(res.json().id).lean();
+  assert.equal(row.orgId, orgId, 'workspace belongs to the sole org');
+  assert.equal(row.ownerId, account.id, 'existing workspace owner semantics are preserved');
+});
+
+test('workspace creation without orgId refuses an ambiguous multi-org membership', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const account = await register('team');
+  await seedOrg(`org-multi-a-${crypto.randomBytes(4).toString('hex')}`, account.id, 'team');
+  await seedOrg(`org-multi-b-${crypto.randomBytes(4).toString('hex')}`, account.id, 'team');
+
+  const res = await workspaceInject(app, account, {
+    nameEncrypted: 'e',
+    recipients: [{ userId: account.id, wrappedKey: 'w' }],
+  });
+  assert.equal(res.statusCode, 400, res.body);
+  assert.equal(res.json().error, 'validation_error');
+});
+
 test('free plan cannot invite collaborators to a note (share-notes gating)', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });

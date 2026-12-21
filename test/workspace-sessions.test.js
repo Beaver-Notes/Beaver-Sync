@@ -11,7 +11,7 @@ process.env.EMAIL_HMAC_KEY = 'test-email-hmac-key-at-least-32-characters-long';
 process.env.AUTH_RATE_LIMIT_PER_MINUTE = '100';
 process.env.LEGACY_AUTH_ENABLED = 'true';
 
-const { close } = require('../src/db');
+const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
 const { Account, Session, Workspace, WorkspaceMember, Subscription, Organization, OrgMember } = require('../src/models');
@@ -242,7 +242,7 @@ test('admin members endpoint joins username but never email onto each member', a
   );
 });
 
-test('removing a member from an organization revokes all their account sessions', async (t) => {
+test('removing a member from an organization revokes only that org\'s sessions', async (t) => {
   const app = await buildApp();
   t.after(async () => { await app.close(); });
 
@@ -252,8 +252,34 @@ test('removing a member from an organization revokes all their account sessions'
   await Organization.create({ id: 'org-remove-1', nameEncrypted: 'e', slug: 'org-remove-1', createdAt: new Date() });
   await OrgMember.create({ orgId: 'org-remove-1', accountId: owner.id, role: 'owner', createdAt: new Date() });
   await OrgMember.create({ orgId: 'org-remove-1', accountId: member.id, role: 'member', createdAt: new Date() });
+  const workspace = await Workspace.create({
+    nameEncrypted: await mlkem.encryptMetadata('Org Workspace'),
+    ownerId: owner.id,
+    orgId: 'org-remove-1',
+    createdAt: new Date(),
+  });
 
-  const memberSession = await makeSession(member.id, null);
+  const orgSession = await makeSession(member.id, workspace.id);
+  const personalSession = await makeSession(member.id, null);
+
+  const personal = await Workspace.create({
+    nameEncrypted: await mlkem.encryptMetadata('Personal Workspace'),
+    ownerId: member.id,
+    createdAt: new Date(),
+  });
+  const now = new Date().toISOString();
+  for (const [workspaceId, noteId] of [[workspace.id, 'note-org-remove'], [personal.id, 'note-personal-remove']]) {
+    await query(
+      `INSERT INTO yjs_doc_updates (id, workspace_id, note_id, update_data, device_id, clock, ts, created_at)
+       VALUES ($1, $2, $3, $4, 'test', 1, $5, $6)`,
+      [crypto.randomUUID(), workspaceId, noteId, Buffer.from('x'), Date.now(), now]
+    );
+    await query(
+      `INSERT INTO note_keys (note_id, user_id, device_id, wrapped_key, created_at)
+       VALUES ($1, $2, 'default', 'x', $3)`,
+      [noteId, member.id, now]
+    );
+  }
 
   const ownerRawId = crypto.randomBytes(32).toString('base64url');
   await Session.create({
@@ -274,8 +300,12 @@ test('removing a member from an organization revokes all their account sessions'
   });
 
   assert.equal(res.statusCode, 200, `Expected 200, got ${res.statusCode}: ${res.body}`);
-  const sessAfter = await Session.findOne({ idHash: memberSession.idHash }).lean();
-  assert.equal(sessAfter.revoked, 1, 'org removal must log the member out everywhere (sessions are account-scoped)');
+  const orgAfter = await Session.findOne({ idHash: orgSession.idHash }).lean();
+  assert.equal(orgAfter.revoked, 1, 'org removal must revoke sessions tied to that org\'s workspaces');
+  const personalAfter = await Session.findOne({ idHash: personalSession.idHash }).lean();
+  assert.equal(personalAfter.revoked, 0, 'org removal must not log the account out of unrelated workspaces');
+  const { rows: remainingKeys } = await query('SELECT note_id FROM note_keys WHERE user_id = $1', [member.id]);
+  assert.deepEqual(remainingKeys.map((r) => r.note_id), ['note-personal-remove'], 'org note-key envelopes are removed, personal ones stay');
 });
 
 test('admin cannot revoke another user\'s account-wide (non-workspace) session', async (t) => {

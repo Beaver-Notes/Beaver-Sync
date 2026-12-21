@@ -79,7 +79,10 @@ test('client transport strings and their call sites stay in sync', () => {
   ]) {
     const callSite = readNotes(file);
     assert.ok(
-      callSite.includes('resolveSyncTransport') || callSite.includes('isPaidPlan'),
+      callSite.includes('resolveSyncTransport') ||
+        callSite.includes('isPaidPlan') ||
+        callSite.includes('activeSyncMode') ||
+        callSite.includes('resolveSyncMode'),
       `${file} must decide the transport from the plan`
     );
     assert.doesNotMatch(callSite, /'(?:folder|remote)'/, `${file} hardcodes a transport string`);

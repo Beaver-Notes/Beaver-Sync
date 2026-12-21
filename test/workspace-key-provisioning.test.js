@@ -305,6 +305,9 @@ test('removing a workspace member deletes every device envelope', async (t) => {
 
   const ownerRows = await query('SELECT COUNT(*)::int AS c FROM workspace_keys WHERE workspace_id = $1 AND user_id = $2', [wsId, ownerId]);
   assert.equal(ownerRows.rows[0].c, 1, 'other members\' envelopes must be untouched');
+
+  const ws = await query('SELECT key_rotation_needed FROM workspaces WHERE id = $1', [wsId]);
+  assert.equal(ws.rows[0].key_rotation_needed, true, 'removal must flag the workspace for client-driven rotation');
 });
 
 test('members reports per-device envelope presence, not an account-level flag', async (t) => {

@@ -49,6 +49,7 @@ test('CORS preflight accepts a localhost web origin on the test app', async () =
     });
     assert.equal(res.statusCode, 204);
     assert.equal(res.headers['access-control-allow-origin'], 'http://localhost:5173');
+    assert.equal(res.headers['access-control-max-age'], '600');
   } finally {
     await app.close();
   }

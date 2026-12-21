@@ -4,6 +4,8 @@
 // snapshots live in object storage under yjs/<workspaceId>/..., which no collector
 // can reach afterwards: yjs-gc enumerates workspaces from the DB, and asset-gc only
 // looks under /assets/. So an erasure that leaves them behind is an erasure gap.
+// Deletion is two-phase now: the request keeps everything, the purge worker
+// applies the plan and does the object cleanup.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -25,8 +27,11 @@ const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { seedAccount } = require('./helpers/factory');
 const { buildApp } = require('../src/server');
 const { createSession } = require('../src/middleware/auth');
+const { purgeDueAccountDeletions } = require('../src/lib/account-lifecycle');
 const r2 = require('../src/services/r2');
 const bcrypt = require('bcrypt');
+
+const quietLog = { info() {}, warn() {}, error() {} };
 
 let origListKeys, origDel;
 
@@ -44,7 +49,7 @@ function restoreR2() {
 test.before(async () => { await setupTestDb(); });
 test.after(async () => { restoreR2(); await close(); });
 
-test('deleting an account erases its Yjs snapshots from object storage', async (t) => {
+test('a purged account erases its Yjs snapshots from object storage', async (t) => {
   await cleanTestDb();
   const store = new Map();
   stubR2(store);
@@ -73,15 +78,25 @@ test('deleting an account erases its Yjs snapshots from object storage', async (
     method: 'DELETE',
     url: '/account',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    payload: { password: 'correct horse battery staple' },
+    payload: {
+      password: 'correct horse battery staple',
+      workspaceActions: [{ workspaceId: wsId, action: 'delete' }],
+    },
   });
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 200, res.body);
+  assert.equal(res.json().pendingDeletion, true);
 
-  // The purge runs in setImmediate after the response, so poll rather than guess.
-  const deadline = Date.now() + 5000;
-  while (store.size > 0 && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
+  // Retention: nothing is gone yet.
+  assert.equal((await query('SELECT COUNT(*)::int c FROM accounts WHERE id=$1', [accountId])).rows[0].c, 1);
+  assert.equal((await query('SELECT COUNT(*)::int c FROM workspaces WHERE id=$1', [wsId])).rows[0].c, 1);
+  assert.deepEqual([...store.keys()].sort(), [`${accountId}/commits/c1.json`, `yjs/${wsId}/note-1/1.yjs`].sort());
+
+  await query("UPDATE account_deletions SET purge_after = NOW() - interval '1 second' WHERE account_id=$1", [accountId]);
+  const purged = await purgeDueAccountDeletions({ log: quietLog });
+  assert.equal(purged.length, 1);
+
+  assert.equal((await query('SELECT COUNT(*)::int c FROM accounts WHERE id=$1', [accountId])).rows[0].c, 0);
+  assert.equal((await query('SELECT COUNT(*)::int c FROM workspaces WHERE id=$1', [wsId])).rows[0].c, 0);
   assert.deepEqual(
     [...store.keys()].filter((k) => k.startsWith('yjs/')), [],
     'the yjs/ namespace survives account deletion: nothing can reclaim it once the workspace row is gone');

@@ -56,7 +56,7 @@ const originalLifecycleHelper = require.cache[lifecycleHelperPath] || null;
 const TEST_KEM_PUBLIC_KEY = 'ab'.repeat(1184);
 const TEST_DEVICE_ID = 'passkey-test-device';
 
-const { close } = require('../src/db');
+const { close, query } = require('../src/db');
 const { setupTestDb } = require('./helpers/db');
 const { buildApp } = require('../src/server');
 const models = require('../src/models');
@@ -391,6 +391,99 @@ test('passkey login complete verifies and issues session', async (t) => {
   assert.ok(body.refreshToken);
   assert.equal(body.user.emailHash, TEST_EMAIL_HASH);
   assert.equal(signCountUpdated, 1);
+});
+
+test('passkey login is denied with sso_required when org or workspace policy requires SSO', async (t) => {
+  const app = await makeApp();
+  t.after(async () => { await app.close(); });
+
+  const suffix = crypto.randomBytes(4).toString('hex');
+  const accountId = `acct-passkey-sso-${suffix}`;
+  const orgId = `org-passkey-sso-${suffix}`;
+  const wsId = `ws-passkey-sso-${suffix}`;
+  const now = new Date().toISOString();
+  t.after(async () => {
+    await query('DELETE FROM scope_policies WHERE scope_id IN ($1, $2)', [orgId, wsId]);
+    await query('DELETE FROM workspace_members WHERE workspace_id = $1', [wsId]);
+    await query('DELETE FROM workspaces WHERE id = $1', [wsId]);
+    await query('DELETE FROM org_members WHERE org_id = $1', [orgId]);
+    await query('DELETE FROM organizations WHERE id = $1', [orgId]);
+    await query('DELETE FROM accounts WHERE id = $1', [accountId]);
+  });
+
+  await query(
+    'INSERT INTO accounts (id, email_hmac, created_at, email_verified) VALUES ($1, $2, $3, true)',
+    [accountId, `hmac-${suffix}`, now]
+  );
+  await query(
+    'INSERT INTO organizations (id, name_encrypted, slug, created_at) VALUES ($1, $2, $3, $4)',
+    [orgId, 'sealed', `slug-${orgId}`, now]
+  );
+  await query(
+    "INSERT INTO org_members (org_id, account_id, role, created_at) VALUES ($1, $2, 'owner', $3)",
+    [orgId, accountId, now]
+  );
+  await query(
+    'INSERT INTO workspaces (id, name_encrypted, owner_id, org_id, created_at) VALUES ($1, $2, $3, $4, $5)',
+    [wsId, '', accountId, orgId, now]
+  );
+  await query(
+    "INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, 'owner', $3)",
+    [wsId, accountId, now]
+  );
+
+  let sessionCreated = 0;
+  models.Session.create = async (data) => { sessionCreated += 1; return { id: 'sess-id', ...data }; };
+  let signCountSaved = false;
+  models.WebAuthnChallenge.findOneAndDelete = async () => ({ challenge: 'test-challenge-2' });
+  models.Account.findOne = async () => ({ id: accountId, emailHmac: TEST_EMAIL_HASH });
+  models.Credential.findOne = async () => ({
+    id: 'cred-1',
+    accountId,
+    credentialId: 'cred-1',
+    publicKey: Buffer.from('public-key-bytes').toString('base64url'),
+    signCount: 0,
+    save: async function () { signCountSaved = true; },
+  });
+  swaImpl.verifyAuthenticationResponse = async () => ({
+    verified: true,
+    authenticationInfo: { newCounter: 1 },
+  });
+
+  // Org-level policy requires SSO.
+  await query(
+    `INSERT INTO scope_policies (scope_type, scope_id, policy, revision, updated_at)
+     VALUES ('org', $1, $2::jsonb, 1, NOW())`,
+    [orgId, JSON.stringify({ values: { 'security.requireSso': true }, locked: ['security.requireSso'] })]
+  );
+  const orgDenied = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/login/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, authenticationResponse: { id: 'cred-1' } }),
+  });
+  assert.equal(orgDenied.statusCode, 403, orgDenied.body);
+  assert.equal(orgDenied.json().error, 'sso_required');
+  assert.equal(sessionCreated, 0);
+  assert.equal(signCountSaved, false);
+
+  // Workspace-level policy alone also requires SSO.
+  await query('DELETE FROM scope_policies WHERE scope_type = $1 AND scope_id = $2', ['org', orgId]);
+  await query(
+    `INSERT INTO scope_policies (scope_type, scope_id, policy, revision, updated_at)
+     VALUES ('workspace', $1, $2::jsonb, 1, NOW())`,
+    [wsId, JSON.stringify({ values: { 'security.requireSso': true }, locked: ['security.requireSso'] })]
+  );
+  const wsDenied = await app.inject({
+    method: 'POST',
+    url: '/auth/passkey/login/complete',
+    headers: { 'content-type': 'application/json' },
+    payload: JSON.stringify({ email: TEST_EMAIL, authenticationResponse: { id: 'cred-1' } }),
+  });
+  assert.equal(wsDenied.statusCode, 403, wsDenied.body);
+  assert.equal(wsDenied.json().error, 'sso_required');
+  assert.equal(sessionCreated, 0);
+  assert.equal(signCountSaved, false);
 });
 
 test('passkey login rejects replay attack with non-increasing counter', async (t) => {
