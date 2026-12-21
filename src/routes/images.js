@@ -93,15 +93,34 @@ async function imageRoutes(app) {
     return reply.send({ hasImage: false, updatedAt: toIso(result.rows[0].image_updated_at) });
   });
 
-  // Accepted visibility: profile avatars are non-secret display metadata and
-  // any authenticated account may fetch them by account id so shared
-  // org/workspace member avatars render consistently. Only the JPEG column is
-  // selected; keys, email, and other account fields never leave this route.
-  // Unauthenticated callers still get 401.
+  // Profile avatars are visible only to the account itself and to accounts
+  // that share an organization or a workspace with it, so collaborators can
+  // render each other's avatars without making every account id fetchable.
+  // Only the JPEG column is selected; keys, email, and other account fields
+  // never leave this route. Unauthenticated callers still get 401, and a
+  // non-shared target is indistinguishable from a missing image (404).
   app.get('/accounts/:id/image', {
     ...protect,
   }, async (req, reply) => {
-    const result = await query('SELECT image_jpeg FROM accounts WHERE id = $1', [req.params.id]);
+    const result = await query(
+      `SELECT a.image_jpeg
+         FROM accounts a
+        WHERE a.id = $1
+          AND (
+            a.id = $2
+            OR EXISTS (
+              SELECT 1 FROM org_members mine
+                JOIN org_members theirs ON theirs.org_id = mine.org_id
+               WHERE mine.account_id = $2 AND theirs.account_id = $1
+            )
+            OR EXISTS (
+              SELECT 1 FROM workspace_members mine
+                JOIN workspace_members theirs ON theirs.workspace_id = mine.workspace_id
+               WHERE mine.account_id = $2 AND theirs.account_id = $1
+            )
+          )`,
+      [req.params.id, req.userId]
+    );
     return sendStoredImage(reply, result.rows[0]);
   });
 

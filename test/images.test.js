@@ -92,6 +92,21 @@ test('image endpoints validate JPEG bytes/size and enforce per-resource authz', 
   assert.match(accountGet.headers['cache-control'], /private/);
   assert.match(accountGet.headers['cache-control'], /no-store/);
   assert.ok(accountGet.rawPayload.equals(JPEG), 'bytes round-trip');
+
+  const selfGet = await app.inject({ method: 'GET', url: `/accounts/${owner.id}/image`, headers: ownerH });
+  assert.equal(selfGet.statusCode, 200, selfGet.body);
+  assert.ok(selfGet.rawPayload.equals(JPEG), 'the account can fetch its own avatar');
+
+  // The editor shares the org workspace but not the organisation; the admin
+  // shares the organisation. Both may see the avatar, a stranger may not.
+  const workspacePeerGet = await app.inject({ method: 'GET', url: `/accounts/${owner.id}/image`, headers: editorH });
+  assert.equal(workspacePeerGet.statusCode, 200, workspacePeerGet.body);
+  assert.ok(workspacePeerGet.rawPayload.equals(JPEG), 'workspace co-members can fetch the avatar');
+  const strangerGet = await app.inject({ method: 'GET', url: `/accounts/${owner.id}/image`, headers: outsiderH });
+  assert.ok([403, 404].includes(strangerGet.statusCode), `stranger must be refused, got ${strangerGet.statusCode}`);
+  assert.notEqual(strangerGet.headers['content-type'], 'image/jpeg');
+  assert.ok(!strangerGet.rawPayload.equals(JPEG), 'a stranger receives no image bytes');
+
   assert.equal((await app.inject({ method: 'GET', url: `/accounts/${owner.id}/image` })).statusCode, 401);
   assert.equal((await app.inject({ method: 'GET', url: `/accounts/${outsider.id}/image`, headers: adminH })).statusCode, 404);
 
