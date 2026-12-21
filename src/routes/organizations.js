@@ -12,6 +12,8 @@ const { ensureDefaultOrgWorkspaceMembership, seatCapReached, revokeExpiredTempor
 const { getAssignmentsForOrg } = require('../lib/org-admin-roles');
 const { ACTIVITY_ACTION_LIST, EVENT_BY_ACTION, serializeWorkspaceActivity } = require('../lib/workspace-activity');
 const { audit } = require('../lib/audit');
+const { orgInviteUrl } = require('../lib/invite-links');
+const { sendOrgInviteEmail } = require('../email');
 const {
   enforceSsoForOrg,
   getEffectivePolicyForOrg,
@@ -90,6 +92,19 @@ function parseTempExpiry(body, { required = false, now = Date.now() } = {}) {
     if (expiresMs === null) expiresMs = now + days * 24 * 60 * 60 * 1000;
   }
   return { expiresAt: new Date(expiresMs), durationDays: Math.max(1, Math.ceil((expiresMs - now) / (24 * 60 * 60 * 1000))) };
+}
+
+// Optional invite email. It is only a delivery address: the invite stays a
+// shareable link, so it is neither bound to nor looked up against an account.
+function parseInviteEmail(value) {
+  if (value === undefined || value === null || value === '') return { email: null };
+  if (typeof value !== 'string') return { error: 'invalid_email' };
+  const email = value.trim();
+  if (!email) return { email: null };
+  if (email.length > 254 || /[\r\n]/.test(email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { error: 'invalid_email' };
+  }
+  return { email };
 }
 
 const { transaction, query } = require('../db/postgres');
@@ -970,8 +985,10 @@ async function organizationRoutes(app) {
   });
 
   app.post('/:id/invite', { preHandler: [app.authenticate, requireOrgPeopleAdmin] }, async (req, reply) => {
-    const { role = 'member', requireApproval = false, maxUses = 0, expiresIn } = req.body ?? {};
+    const { role = 'member', requireApproval = false, maxUses = 0, expiresIn, email: emailRaw } = req.body ?? {};
     if (!['member', 'admin', 'temporary_member'].includes(role)) return reply.status(400).send({ error: 'invalid_role' });
+    const parsedEmail = parseInviteEmail(emailRaw);
+    if (parsedEmail.error) return reply.status(400).send({ error: parsedEmail.error });
     let durationDays = null;
     if (role === 'temporary_member') {
       const parsed = parseTempExpiry(req.body ?? {}, { required: true });
@@ -991,10 +1008,9 @@ async function organizationRoutes(app) {
     const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
     let expiresAt = null;
     if (expiresIn) { const ms = parseInt(expiresIn, 10); if (Number.isFinite(ms) && ms > 0) expiresAt = new Date(Date.now() + ms).toISOString(); }
-    // Org invites are link/token based; email-targeted delivery is not
-    // implemented, so an email field in the body is not pretended to be sent.
-    // The raw token is returned once for out-of-band sharing; only its hash is
-    // stored, and GET returns safe metadata only.
+    // The invite stays a link/token: only its hash is stored, and GET returns
+    // safe metadata only. A supplied email is just a delivery target for that
+    // link, never a membership condition, so no account lookup happens here.
     const invite = await OrgInvite.create({
       orgId: req.orgId, createdBy: req.userId, tokenHash, role, durationDays,
       requireApproval: approvalRequired ? 1 : 0, maxUses, usedCount: 0, expiresAt,
@@ -1002,9 +1018,19 @@ async function organizationRoutes(app) {
     // Creating an invite is an explicit admin re-entry decision: lift manual
     // removal blocks for this org. SCIM blocks stay until the IdP reactivates.
     await clearManualDeprovisionsForOrg(req.orgId);
+    const inviteUrl = orgInviteUrl(rawToken);
+    if (parsedEmail.email) {
+      const inviter = await Account.findById(req.userId, { username: 1 }).lean();
+      await sendOrgInviteEmail(app, parsedEmail.email, {
+        inviterName: inviter?.username || 'Someone',
+        inviteUrl,
+        expiresOn: expiresAt ? new Date(expiresAt).toISOString().slice(0, 10) : null,
+      });
+    }
     const createdView = {
       id: invite.id,
       token: rawToken,
+      inviteUrl,
       role,
       requireApproval: approvalRequired,
       maxUses,

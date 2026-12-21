@@ -121,6 +121,33 @@ async function sendWithAlias(app, accountId, subject, html) {
   }
 }
 
+// Raw-address delivery for mail that is not tied to an account (for example an
+// organization invite sent before the recipient has signed up). Everything
+// else should keep using the privacy-preserving alias path above.
+async function sendToAddress(app, to, subject, html) {
+  const client = getResend();
+  if (!client) {
+    app.log.debug("RESEND_API_KEY not set - skipping email");
+    return;
+  }
+
+  if (process.env.EMAIL_ENABLED === "false") {
+    app.log.debug("EMAIL_ENABLED=false - skipping email send");
+    return;
+  }
+
+  try {
+    await client.emails.send({
+      from: FROM_ADDRESS,
+      to: sanitizeHeader(to),
+      subject,
+      html,
+    });
+  } catch (err) {
+    app.log.error({ err }, "Failed to send email");
+  }
+}
+
 async function forwardToRealEmail(alias, emailContent) {
   const resolved = await resolveAlias(alias);
   if (!resolved) {
@@ -334,5 +361,6 @@ module.exports = {
   deleteAlias,
   deleteAliasesForAccount,
   sendWithAlias,
+  sendToAddress,
   forwardToRealEmail,
 };

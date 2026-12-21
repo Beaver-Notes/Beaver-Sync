@@ -39,4 +39,7 @@ module.exports = async function inviteRelayRoutes(app) {
 
   app.get('/join-ws/:token', { config }, async (req, reply) =>
     send(reply, 'beaver-notes://join-ws/', req.params.token));
+
+  app.get('/join-org/:token', { config }, async (req, reply) =>
+    send(reply, 'beaver-notes://join-org/', req.params.token));
 };

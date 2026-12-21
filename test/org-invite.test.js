@@ -10,10 +10,19 @@ process.env.SESSION_HMAC_KEY = 'test-session-hmac-key-at-least-32-characters-lon
 process.env.EMAIL_HMAC_KEY = 'test-email-hmac-key-at-least-32-characters-long';
 process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.ENTERPRISE_MODE = 'false';
+process.env.INVITE_URL_BASE = 'https://invite.test';
 
 const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { seedAccount } = require('./helpers/factory');
+const emailTemplates = require('../src/email');
+
+const sentInviteEmails = [];
+const originalSendOrgInviteEmail = emailTemplates.sendOrgInviteEmail;
+emailTemplates.sendOrgInviteEmail = (_app, to, data) => {
+  sentInviteEmails.push({ to, ...data });
+};
+
 const { buildApp } = require('../src/server');
 const { createSession } = require('../src/middleware/auth');
 
@@ -57,6 +66,7 @@ test.before(async () => {
 });
 
 test.after(async () => {
+  emailTemplates.sendOrgInviteEmail = originalSendOrgInviteEmail;
   await close();
 });
 
@@ -106,6 +116,45 @@ test('admin creates an invite that returns a raw token and grants membership on 
   const duplicate = await inject(app, joinerSession, 'POST', `/organizations/join/${created.token}`);
   assert.equal(duplicate.statusCode, 409);
   assert.equal(duplicate.json().error, 'already_member');
+});
+
+test('a valid invite email is sent the link once; invalid is rejected; omitted sends nothing', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const ownerSession = await createSession('inv-owner', { headers: {} });
+  sentInviteEmails.length = 0;
+
+  const create = await inject(app, ownerSession, 'POST', '/organizations/org-invite-1/invite', {
+    role: 'member',
+    email: 'new-person@example.com',
+  });
+  assert.equal(create.statusCode, 201, create.body);
+  const created = create.json();
+  assert.ok(created.token && created.token.length === 64);
+  assert.equal(created.inviteUrl, `https://invite.test/join-org/${created.token}`);
+  assert.equal(sentInviteEmails.length, 1, 'an explicit address gets exactly one email');
+  assert.equal(sentInviteEmails[0].to, 'new-person@example.com');
+  assert.equal(sentInviteEmails[0].inviteUrl, created.inviteUrl);
+  assert.ok(!create.body.includes('new-person@example.com'), 'the address is not echoed in the response');
+
+  sentInviteEmails.length = 0;
+  const invitesBefore = (await query('SELECT COUNT(*)::int AS c FROM org_invites WHERE org_id=$1', ['org-invite-1'])).rows[0].c;
+  const invalid = await inject(app, ownerSession, 'POST', '/organizations/org-invite-1/invite', {
+    role: 'member',
+    email: 'not-an-email',
+  });
+  assert.equal(invalid.statusCode, 400);
+  assert.equal(invalid.json().error, 'invalid_email');
+  assert.equal(sentInviteEmails.length, 0, 'an invalid address sends nothing');
+  const invitesAfter = (await query('SELECT COUNT(*)::int AS c FROM org_invites WHERE org_id=$1', ['org-invite-1'])).rows[0].c;
+  assert.equal(invitesAfter, invitesBefore, 'a rejected address creates no invite');
+
+  sentInviteEmails.length = 0;
+  const noEmail = await inject(app, ownerSession, 'POST', '/organizations/org-invite-1/invite', { role: 'member' });
+  assert.equal(noEmail.statusCode, 201, noEmail.body);
+  assert.ok(noEmail.json().token);
+  assert.equal(noEmail.json().inviteUrl, `https://invite.test/join-org/${noEmail.json().token}`);
+  assert.equal(sentInviteEmails.length, 0, 'omitting the address sends nothing');
 });
 
 test('a keyless user cannot join via invite and is rejected with 403 keypair_required', async (t) => {

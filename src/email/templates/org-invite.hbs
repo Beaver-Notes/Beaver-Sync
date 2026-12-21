@@ -1,0 +1,20 @@
+<!-- src/email/templates/org-invite.hbs -->
+{{#> base}}
+  {{#*inline "header-block"}}
+    <img src="{{logoUrl}}" alt="Beaver Sync" width="64" height="64" style="border-radius: 14px;">
+    <h1>You've been invited!</h1>
+  {{/inline}}
+
+  {{#*inline "footer-block"}}
+    Beaver Sync &middot; <a href="https://beavernotes.com">beavernotes.com</a>
+  {{/inline}}
+
+  <p><strong>{{inviterName}}</strong> invited you to join their organization on Beaver Sync.</p>
+  <p>Collaborate on notes in real-time, stay in sync, and build something great together.</p>
+  <p class="btn-row">
+    <a href="{{inviteUrl}}" class="btn-primary">Join organization</a>
+  </p>
+  <div class="callout">
+    {{#if expiresOn}}This invitation expires on {{expiresOn}}. {{/if}}You'll need a Beaver Sync account to join.
+  </div>
+{{/base}}

@@ -1,7 +1,7 @@
 'use strict';
 
 const { render, getLogoDataUri } = require('./renderer');
-const { sendWithAlias } = require('../lib/email');
+const { sendWithAlias, sendToAddress } = require('../lib/email');
 
 function buildData(overrides = {}) {
   return { logoUrl: getLogoDataUri(), ...overrides };
@@ -46,6 +46,15 @@ async function sendWorkspaceInviteEmail(app, userId, data) {
   return sendWithAlias(app, userId, `${data.inviterName} invited you to a workspace`, html);
 }
 
+// Org invites may target an address that has no account yet, so they go to the
+// raw address instead of an alias. Callers must not look the address up first:
+// delivery must not reveal whether an account exists.
+async function sendOrgInviteEmail(app, to, data) {
+  const html = render('org-invite', buildData(data));
+  if (!html) return;
+  return sendToAddress(app, to, `${data.inviterName} invited you to an organization`, html);
+}
+
 async function sendNoteInviteEmail(app, userId, data) {
   const html = render('note-invite', buildData(data));
   if (!html) return;
@@ -65,6 +74,7 @@ module.exports = {
   sendPasswordChangedEmail,
   sendAccountDeletedEmail,
   sendWorkspaceInviteEmail,
+  sendOrgInviteEmail,
   sendNoteInviteEmail,
   sendSubscriptionReceiptEmail,
 };

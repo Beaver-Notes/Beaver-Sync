@@ -96,6 +96,9 @@ test('GET recomputes the invite token so a share URL survives a restart', async 
   const wsRelay = await app.inject({ method: 'GET', url: `/join-ws/${created.token}` });
   assert.equal(wsRelay.statusCode, 200, wsRelay.body);
   assert.match(wsRelay.body, new RegExp(`beaver-notes://join-ws/${created.token}`));
+  const orgRelay = await app.inject({ method: 'GET', url: `/join-org/${created.token}` });
+  assert.equal(orgRelay.statusCode, 200, orgRelay.body);
+  assert.match(orgRelay.body, new RegExp(`beaver-notes://join-org/${created.token}`));
   const invalidRelay = await app.inject({ method: 'GET', url: '/join/short' });
   assert.equal(invalidRelay.statusCode, 400, invalidRelay.body);
   assert.equal(
