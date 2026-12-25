@@ -23,6 +23,10 @@ function readNotes(file) {
   return fs.readFileSync(full, 'utf8');
 }
 
+function clientCheckedOut() {
+  return fs.existsSync(path.join(notesRoot, 'lib', 'api', 'types.js'));
+}
+
 function frozenObject(source, name, file) {
   const block = source.match(new RegExp(`export const ${name} = Object\\.freeze\\(\\{([\\s\\S]*?)\\}\\)`));
   assert.ok(block, `${file} no longer exports ${name} as a frozen object`);
@@ -33,7 +37,8 @@ function frozenObject(source, name, file) {
   return entries;
 }
 
-test('client and server plan ids stay identical', () => {
+test('client and server plan ids stay identical', (t) => {
+  if (!clientCheckedOut()) return t.skip('client repo not checked out');
   const source = readNotes(path.join('lib', 'api', 'types.js'));
   const clientPlans = frozenObject(source, 'PLAN_NAMES', 'types.js');
 
@@ -56,7 +61,8 @@ test('client and server plan ids stay identical', () => {
   );
 });
 
-test('client transport strings and their call sites stay in sync', () => {
+test('client transport strings and their call sites stay in sync', (t) => {
+  if (!clientCheckedOut()) return t.skip('client repo not checked out');
   const source = readNotes(path.join('lib', 'api', 'types.js'));
   const transport = frozenObject(source, 'SYNC_TRANSPORT', 'types.js');
 
