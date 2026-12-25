@@ -656,6 +656,7 @@ test('a chunk slot for a note bound to another workspace is dropped, not stored'
   // duplicate `account-1-sub` subscription row).
   await query('INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)', ['workspace-2', 'name', 'account-1', now]);
   await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', ['workspace-2', 'account-1', 'owner', now]);
+  await query("INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)", ['workspace-2', now]);
   const owner = await createSession('account-1', { headers: {} });
 
   // slot-note already lives in workspace-1 (bound by the earlier test).
@@ -685,6 +686,7 @@ test('a snapshot-only note cannot be rebound by a push from another workspace', 
   const inconsistentNoteId = 'multi-workspace-bound-note';
   await query('INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)', [foreignWorkspaceId, 'name', 'account-1', now]);
   await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', [foreignWorkspaceId, 'account-1', 'owner', now]);
+  await query("INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)", [foreignWorkspaceId, now]);
   await query(`INSERT INTO sync_document_state
     (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at)
     VALUES ($1, $2, 1, 'snapshot-key', 10, 1, $3)`, ['workspace-1', noteId, now]);
@@ -731,6 +733,10 @@ test('concurrent first pushes cannot bind the same note to different workspaces'
   await query(
     'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)',
     [foreignWorkspaceId, 'account-1', 'owner', now]
+  );
+  await query(
+    "INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)",
+    [foreignWorkspaceId, now]
   );
   await query(`CREATE OR REPLACE FUNCTION delay_binding_race_insert() RETURNS trigger AS $$
     BEGIN
@@ -817,6 +823,7 @@ test('a note whose id ends in a chunk-slot suffix binds literally once it has ro
   t.after(async () => { await app.close(); });
   await query('INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1, $2, $3, $4)', ['workspace-4', 'name', 'account-1', now]);
   await query('INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)', ['workspace-4', 'account-1', 'owner', now]);
+  await query("INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)", ['workspace-4', now]);
   const owner = await createSession('account-1', { headers: {} });
   const push = (noteId, workspaceId, ts) => request(app, owner, '/yjs/push-batch', {
     workspaceId,
@@ -906,4 +913,73 @@ test('database row docs sync under workspace role: editor allowed, viewer and ou
   const outsiderPush = await request(app, outsider, '/yjs/push-batch', pushFor(`${ROW_DOC}-outsider`));
   assert.equal(outsiderPush.statusCode, 403);
   assert.equal(outsiderPush.json().error, 'not_workspace_member');
+});
+
+test('push accepts a multi-MB update (base64 regex stack overflowed at this size)', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const session = await createSession('account-1', { headers: {} });
+  // 6MB of bytes -> 8M base64 chars. The old
+  // `/^(?:[A-Za-z0-9+/]{4})*(?:...)?$/` guard recursed per 4-char group and
+  // threw RangeError (500) at this size; the round-trip check replaces it.
+  const data = Buffer.alloc(6_000_000, 7).toString('base64');
+  const response = await request(app, session, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId: 'large-push-note', updates: [{ key: 'large-push-note~~device-a~~30~~1.yjs.json', data, deviceId: 'device-a', sequence: 1, ts: 30 }] }],
+  });
+
+  assert.equal(response.statusCode, 201, response.body);
+  assert.equal(response.json().accepted, 1);
+});
+
+test('push accepts a schema-boundary key (256-char noteId segment)', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  const session = await createSession('account-1', { headers: {} });
+  const noteId = 'n'.repeat(256);
+  const response = await request(app, session, '/yjs/push-batch', {
+    workspaceId: 'workspace-1',
+    notes: [{ noteId, updates: [{ key: `${noteId}~~device-a~~40~~1.yjs.json`, data: Buffer.from('boundary').toString('base64'), deviceId: 'device-a', sequence: 1, ts: 40 }] }],
+  });
+
+  assert.equal(response.statusCode, 201, response.body);
+  assert.equal(response.json().accepted, 1);
+});
+
+test('push is refused until the workspace is initialized', async (t) => {
+  const app = await buildApp();
+  t.after(async () => { await app.close(); });
+  await seedAccount('preinit-owner');
+  await seedWorkspace('preinit-workspace', 'preinit-owner');
+  // seedWorkspace provisions `initialized`; drop back to pre-seed for the test.
+  await query(
+    "UPDATE sync_workspace_state SET status = 'empty', generation = 0 WHERE workspace_id = $1",
+    ['preinit-workspace']
+  );
+  const session = await createSession('preinit-owner', { headers: {} });
+  const push = () => app.inject({
+    method: 'POST',
+    url: '/yjs/push-batch',
+    headers: {
+      authorization: `Bearer ${session}`,
+      'content-type': 'application/json',
+      'x-device-id': 'device-a',
+      'x-workspace-id': 'preinit-workspace',
+      'x-sync-init-gate': '1',
+    },
+    payload: {
+      workspaceId: 'preinit-workspace',
+      notes: [{ noteId: 'preinit-note', updates: [{ key: 'preinit-note~~device-a~~50~~1.yjs.json', data: Buffer.from('x').toString('base64'), deviceId: 'device-a', sequence: 1, ts: 50 }] }],
+    },
+  });
+
+  const refused = await push();
+  assert.equal(refused.statusCode, 503, refused.body);
+  assert.equal(refused.json().error, 'sync_not_initialized');
+  assert.equal(refused.json().status, 'empty');
+
+  await query("UPDATE sync_workspace_state SET status = 'initialized' WHERE workspace_id = $1", ['preinit-workspace']);
+  const accepted = await push();
+  assert.equal(accepted.statusCode, 201, accepted.body);
+  assert.equal(accepted.json().accepted, 1);
 });

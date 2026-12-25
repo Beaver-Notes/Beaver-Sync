@@ -8,17 +8,25 @@ const {
   getVaultKeyParams,
   claimInitialization,
   getInitializationClaim,
+  renewInitializationClaim,
   completeInitialization,
   resetState,
   listDownloadableSnapshots,
 } = require('../repositories/syncWorkspaceState');
 const { requireWorkspaceMember, requireWorkspaceOwner } = require('../middleware/org');
-const { requireNoteAccess } = require('./yjs-sync');
+const { requireNoteAccess, requirePaidWorkspaceOwner } = require('./yjs-sync');
 const { audit } = require('../lib/audit');
 const { query } = require('../db');
-const { advanceDocumentSyncState } = require('../persistence/yjs-queries');
+const { advanceDocumentSyncState, deleteUpdatesCovered } = require('../persistence/yjs-queries');
+const { resolveQuotaAndUsed } = require('../db/asset-reservations');
+const { isMetaDoc } = require('../persistence/note-binding');
 
-const CLAIM_TTL_MS = 30 * 60 * 1000;
+// New clients heartbeat while seeding; their lease is short so a crashed
+// holder blocks another device for at most two minutes. Clients that predate
+// the renew endpoint keep the original 30-minute lease so a long seed cannot
+// expire on them mid-upload.
+const CLAIM_TTL_MS = 2 * 60 * 1000;
+const LEGACY_CLAIM_TTL_MS = 30 * 60 * 1000;
 
 const VERIFY_CONCURRENCY = 8;
 
@@ -26,12 +34,23 @@ const { mapWithConcurrency } = require('../lib/concurrency');
 const { assetStoreKey } = require('./assets-shared');
 
 const WorkspaceSchema = z.object({ workspaceId: z.string().min(1) });
+const ClaimSchema = WorkspaceSchema.extend({ leaseRenewal: z.boolean().optional() });
+const CoveredCheckpointSchema = z.record(
+  z.string().min(1).max(128),
+  z.object({
+    ts: z.number().int().nonnegative(),
+    sequence: z.number().int().nonnegative(),
+  }).strict()
+).refine((value) => Object.keys(value).length <= 1000, {
+  message: 'too many covered devices',
+});
 // Destructive reset must be explicit: a boolean confirmation plus the caller
 // typing the workspace id back, so a mis-aimed request cannot clear a live
 // workspace's sync state. Vault key params are kept so members can rejoin.
 const ResetSchema = WorkspaceSchema.extend({
   confirm: z.literal(true),
   confirmWorkspaceId: z.string().min(1),
+  token: z.string().min(1).optional(),
 });
 const CompleteSchema = WorkspaceSchema.extend({
   token: z.string().min(1),
@@ -115,11 +134,11 @@ function documentState(row) {
   };
 }
 
-async function readState(workspaceId) {
+async function readState(workspaceId, accountId = null) {
   const state = await getStatus(workspaceId);
   const docRows = await listDocuments(workspaceId);
   const documents = docRows.map(documentState);
-  const vaultRow = await getVaultKeyParams(workspaceId);
+  const vaultRow = await getVaultKeyParams(workspaceId, accountId);
 
   // A workspace with journal rows but no `sync_workspace_state` row (created
   // before every creation path provisioned it, or lost to a partial restore)
@@ -169,20 +188,31 @@ async function syncStateRoutes(app) {
     // `readState` always answers for a member's workspace: membership has been
     // proved above, so a missing state row is reported as `empty` rather than as
     // a 404 the client reads as "skip this workspace".
-    return reply.send(await readState(workspaceId));
+    return reply.send(await readState(workspaceId, req.userId));
   });
 
   app.post('/initialize/claim', protect, async (req, reply) => {
-    const parsed = WorkspaceSchema.safeParse(req.body);
+    const parsed = ClaimSchema.safeParse(req.body ?? {});
     if (!parsed.success) return reply.status(400).send({ error: 'validation_error', message: parsed.error.errors[0].message });
-    const { workspaceId } = parsed.data;
+    const { workspaceId, leaseRenewal } = parsed.data;
     const membership = await requireWorkspaceOwner(req, reply, workspaceId);
     if (reply.sent || !membership) return;
+    if (!await requirePaidWorkspaceOwner(req, reply, membership)) return;
 
     const token = crypto.randomBytes(32).toString('base64url');
-    const expiresAt = new Date(Date.now() + CLAIM_TTL_MS).toISOString();
+    const ttlMs = leaseRenewal ? CLAIM_TTL_MS : LEGACY_CLAIM_TTL_MS;
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
     const now = new Date().toISOString();
-    const claimed = await claimInitialization({ workspaceId, token, expiresAt, now });
+    // Same-device reclaim: after a crash/restart the same owner device can take
+    // its unexpired lease back immediately; another device still waits for the
+    // TTL so two seeders never race.
+    const claimed = await claimInitialization({
+      workspaceId,
+      token,
+      expiresAt,
+      now,
+      deviceId: req.sessionDeviceId || null,
+    });
     if (!claimed) {
       const state = await getStatus(workspaceId);
       const heldUntil = state ? state.initialization_expires_at ?? null : null;
@@ -200,6 +230,27 @@ async function syncStateRoutes(app) {
     return reply.send({ token, expiresAt });
   });
 
+  app.post('/initialize/renew', protect, async (req, reply) => {
+    const parsed = WorkspaceSchema.extend({ token: z.string().min(1) }).safeParse(req.body);
+    if (!parsed.success) return reply.status(400).send({ error: 'validation_error', message: parsed.error.errors[0].message });
+    const { workspaceId, token } = parsed.data;
+    const membership = await requireWorkspaceOwner(req, reply, workspaceId);
+    if (reply.sent || !membership) return;
+
+    const now = new Date().toISOString();
+    const claim = await getInitializationClaim(workspaceId);
+    if (!claim || claim.initialization_token !== token) {
+      return reply.status(403).send({ error: 'invalid_initialization_token' });
+    }
+    if (!claim.initialization_expires_at || claim.initialization_expires_at <= now) {
+      return reply.status(403).send({ error: 'initialization_token_expired' });
+    }
+    const expiresAt = new Date(Date.now() + CLAIM_TTL_MS).toISOString();
+    const renewed = await renewInitializationClaim({ workspaceId, token, expiresAt, now });
+    if (!renewed) return reply.status(403).send({ error: 'initialization_token_expired' });
+    return reply.send({ ok: true, expiresAt });
+  });
+
   app.post('/initialize/complete', protect, async (req, reply) => {
     const parsed = CompleteSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -209,6 +260,7 @@ async function syncStateRoutes(app) {
     const { workspaceId, token, generation, documents, assets } = parsed.data;
     const membership = await requireWorkspaceOwner(req, reply, workspaceId);
     if (reply.sent || !membership) return;
+    if (!await requirePaidWorkspaceOwner(req, reply, membership)) return;
     if (documents.some((document) => document.snapshotGeneration !== generation)) {
       req.log.warn({ generation, docs: documents.map((d) => d.snapshotGeneration) }, 'initialize/complete generation mismatch (doc)');
       return reply.status(400).send({ error: 'snapshot_generation_mismatch' });
@@ -258,7 +310,16 @@ async function syncStateRoutes(app) {
     const complete = await completeInitialization({ workspaceId, token, generation, documents, now });
     if (complete.error === 'expired_token') return reply.status(403).send({ error: 'initialization_token_expired' });
     if (complete.error === 'invalid_token') return reply.status(403).send({ error: 'invalid_initialization_token' });
-    if (complete.error === 'note_workspace_mismatch') return reply.status(409).send({ error: complete.error });
+    if (complete.error === 'note_workspace_mismatch') {
+      req.log.warn(
+        { workspaceId, conflictingNoteIds: complete.conflictingNoteIds },
+        'initialize/complete note/workspace mismatch'
+      );
+      return reply.status(409).send({
+        error: complete.error,
+        conflictingNoteIds: complete.conflictingNoteIds,
+      });
+    }
     if (complete.purged.length > 0) {
       // Same audit event as the push-path purge (routes/yjs-sync.js), so both
       // registration doors leave the same forensic trail.
@@ -279,6 +340,7 @@ async function syncStateRoutes(app) {
     const { workspaceId, token, noteId, generation, data } = parsed.data;
     const membership = await requireWorkspaceOwner(req, reply, workspaceId);
     if (reply.sent || !membership) return;
+    if (!await requirePaidWorkspaceOwner(req, reply, membership)) return;
 
     const now = new Date().toISOString();
     const claim = await getInitializationClaim(workspaceId);
@@ -345,6 +407,10 @@ async function syncStateRoutes(app) {
         allowedContentTypes: ['application/json'],
         maxContentLength: promoteBodyLimit,
       },
+      rateLimit: {
+        max: parseInt(process.env.SNAPSHOT_PROMOTE_RATE_LIMIT_PER_MINUTE ?? '120', 10),
+        timeWindow: '1 minute',
+      },
     },
   }, async (req, reply) => {
     const parsed = z.object({
@@ -352,14 +418,20 @@ async function syncStateRoutes(app) {
       noteId: z.string().min(1),
       generation: z.number().int().positive(),
       snapshotTs: z.number().int().nonnegative().default(0),
+      covered: CoveredCheckpointSchema.optional(),
       data: z.string().min(1),
     }).strict().safeParse(req.body);
     if (!parsed.success) {
       return reply.status(400).send({ error: 'validation_error', message: parsed.error.errors[0].message });
     }
-    const { workspaceId, noteId, generation, snapshotTs, data } = parsed.data;
+    const { workspaceId, noteId, generation, snapshotTs, covered, data } = parsed.data;
     const membership = await requireWorkspaceOwner(req, reply, workspaceId);
     if (reply.sent || !membership) return;
+    // Snapshot upload is cloud sync state: a free owner workspace must not
+    // accumulate snapshots (and old free-plan leftovers must stop growing).
+    // Free invited collaborators still pull/push shared notes via their role
+    // checks; this only blocks the free workspace owner from writing here.
+    if (!await requirePaidWorkspaceOwner(req, reply, membership)) return;
 
     const storage = getObjectStorage();
     if (!storage) return reply.status(503).send({ error: 'storage_unavailable' });
@@ -375,20 +447,72 @@ async function syncStateRoutes(app) {
     } catch {
       return reply.status(400).send({ error: 'invalid_base64' });
     }
+    // A snapshot is only valid for a note that actually exists in this
+    // workspace's journal/state (or the meta doc). Foreign notes get the
+    // existing 409 mismatch without a wasted R2 PUT; unknown ids get 404.
+    // Without this, any paid caller could invent unlimited note ids and store
+    // 32 MB per id in R2, bypassing quotas.
+    if (noteId !== 'meta') {
+      const own = await query(
+        `SELECT 1 AS exists FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2
+         UNION ALL
+         SELECT 1 AS exists FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2
+         LIMIT 1`,
+        [workspaceId, noteId]
+      );
+      if (own.rows.length === 0) {
+        const foreign = await query(
+          `SELECT 1 AS exists FROM yjs_doc_updates WHERE note_id = $1
+           UNION ALL
+           SELECT 1 AS exists FROM sync_document_state WHERE note_id = $1
+           LIMIT 1`,
+          [noteId]
+        );
+        if (foreign.rows.length > 0) {
+          return reply.status(409).send({ error: 'note_workspace_mismatch' });
+        }
+        return reply.status(404).send({ error: 'note_not_found', message: 'Note does not exist in any workspace.' });
+      }
+    }
+
     // Distinct snapshots that race for the same generation must not overwrite
     // one another while the database conditionally chooses a single winner.
     // Content-addressing keeps retries of the identical snapshot idempotent.
     const key = promotedSnapshotKeyFor(workspaceId, noteId, generation, body);
 
-    let previousSnapshotKey = null;
-    try {
-      const prior = await query(
-        'SELECT snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
-        [workspaceId, noteId]
-      );
-      previousSnapshotKey = prior.rows[0]?.snapshot_key ?? null;
-    } catch {
-      // Unknown previous key: the put below still proceeds; cleanup just no-ops.
+    const prior = await query(
+      'SELECT snapshot_generation, snapshot_key, snapshot_bytes FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+      [workspaceId, noteId]
+    );
+    const previous = prior.rows[0] || null;
+    const previousSnapshotKey = previous?.snapshot_key ?? null;
+    if (previous && Number(previous.snapshot_generation) >= generation) {
+      // Stale/equal-generation retry: no new object is needed. Returning the
+      // recorded winner avoids a wasted Class A PUT and never replaces bytes.
+      return reply.send({
+        ok: true,
+        stale: true,
+        workspaceId,
+        noteId,
+        generation: previous.snapshot_generation,
+        key: previousSnapshotKey,
+        reclaimedRows: 0,
+        reclaimedBytes: 0,
+      });
+    }
+
+    const previousBytes = Number(previous?.snapshot_bytes ?? 0);
+    const delta = body.length - previousBytes;
+    if (delta > 0) {
+      const { quota, used } = await resolveQuotaAndUsed(req.userId, workspaceId);
+      if (quota !== Number.MAX_SAFE_INTEGER && used + delta > quota) {
+        return reply.status(507).send({
+          error: 'storage_quota_exceeded',
+          message: 'Snapshot would exceed the workspace storage quota.',
+          storageUsedBytes: used,
+          storageQuotaBytes: quota,
+        });
+      }
     }
 
     try {
@@ -401,14 +525,44 @@ async function syncStateRoutes(app) {
 
     let advance;
     try {
-      advance = await advanceDocumentSyncState(workspaceId, noteId, generation, key, snapshotTs);
+      advance = await advanceDocumentSyncState(
+        workspaceId, noteId, generation, key, snapshotTs, undefined,
+        covered || null,
+        body.length
+      );
     } catch {
       // The snapshot bytes are already in R2 under this content-addressed key;
       // retrying the identical upload cannot overwrite a different snapshot.
       return reply.status(503).send({ error: 'snapshot_promote_failed' });
     }
-    if (advance.conflict) return reply.status(409).send({ error: 'note_workspace_mismatch' });
+    if (advance.conflict) {
+      if (typeof storage.del === 'function') {
+        try { await storage.del(key); } catch {}
+      }
+      return reply.status(409).send({ error: 'note_workspace_mismatch' });
+    }
     const advanced = advance.advanced;
+    const appliedDelta = body.length - Number(advance.previousBytes ?? previousBytes);
+    if (advanced && appliedDelta !== 0) {
+      try {
+        await query(
+          'UPDATE workspaces SET storage_used_bytes = GREATEST(storage_used_bytes + $1, 0) WHERE id = $2',
+          [appliedDelta, workspaceId]
+        );
+      } catch (err) {
+        req.log.warn({ err: err?.message, workspaceId, noteId }, 'snapshot promote ledger update failed');
+      }
+    }
+    // The snapshot is verified and recorded; reclaim only the journal rows its
+    // client checkpoint covers. Never delete on a stale/equal-generation retry.
+    let reclaimed = { deleted: 0, bytes: 0 };
+    if (advanced && covered && Object.keys(covered).length > 0) {
+      try {
+        reclaimed = await deleteUpdatesCovered(workspaceId, noteId, covered);
+      } catch (err) {
+        req.log.warn({ err: err?.message, workspaceId, noteId }, 'snapshot promote journal reclaim failed');
+      }
+    }
 
     const { rows } = await query(
       'SELECT snapshot_generation, snapshot_key FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
@@ -432,7 +586,7 @@ async function syncStateRoutes(app) {
         }
       }
     }
-    return reply.send({ ok: true, workspaceId, noteId, generation: recorded, key: recordedKey });
+    return reply.send({ ok: true, workspaceId, noteId, generation: recorded, key: recordedKey, reclaimedRows: reclaimed.deleted, reclaimedBytes: reclaimed.bytes });
   });
 
   app.post('/initialize/snapshot-urls', protect, async (req, reply) => {
@@ -445,6 +599,7 @@ async function syncStateRoutes(app) {
     const { workspaceId, token, noteIds } = parsed.data;
     const membership = await requireWorkspaceOwner(req, reply, workspaceId);
     if (reply.sent || !membership) return;
+    if (!await requirePaidWorkspaceOwner(req, reply, membership)) return;
 
     const now = new Date().toISOString();
     const claim = await getInitializationClaim(workspaceId);
@@ -478,7 +633,7 @@ async function syncStateRoutes(app) {
     if (!parsed.success) {
       return reply.status(400).send({ error: 'confirmation_required', message: 'Reset requires confirm:true and confirmWorkspaceId matching the workspace id.' });
     }
-    const { workspaceId, confirmWorkspaceId } = parsed.data;
+    const { workspaceId, confirmWorkspaceId, token } = parsed.data;
     if (confirmWorkspaceId !== workspaceId) {
       return reply.status(400).send({ error: 'confirmation_required', message: 'confirmWorkspaceId must match workspaceId.' });
     }
@@ -486,8 +641,31 @@ async function syncStateRoutes(app) {
     if (reply.sent || !membership) return;
 
     const state = await getStatus(workspaceId);
+    if (state?.status === 'initializing' && (!token || token !== state.initialization_token)) {
+      return reply.status(403).send({ error: 'invalid_initialization_token', message: 'Reset requires the active initialization token.' });
+    }
     const now = new Date().toISOString();
+    const priorSnapshots = await query(
+      'SELECT snapshot_key, snapshot_bytes FROM sync_document_state WHERE workspace_id = $1 AND snapshot_key IS NOT NULL',
+      [workspaceId]
+    );
     await resetState({ workspaceId, now });
+    const storage = getObjectStorage();
+    let snapshotBytes = 0;
+    for (const row of priorSnapshots.rows) {
+      snapshotBytes += Number(row.snapshot_bytes ?? 0);
+      if (storage && typeof storage.del === 'function' && row.snapshot_key) {
+        try { await storage.del(row.snapshot_key); } catch {}
+      }
+    }
+    if (snapshotBytes > 0) {
+      try {
+        await query(
+          'UPDATE workspaces SET storage_used_bytes = GREATEST(storage_used_bytes - $1, 0) WHERE id = $2',
+          [snapshotBytes, workspaceId]
+        );
+      } catch {}
+    }
     audit(req, 'sync_state_reset', { workspaceId, generation: state?.generation ?? 0 });
     return reply.send({ ok: true, workspaceId, status: 'empty' });
   });
@@ -503,7 +681,7 @@ async function syncStateRoutes(app) {
     if (reply.sent || !access) return;
     // The workspace meta document is not an individually shared note. An
     // invitee must never use this exact-note endpoint to obtain it.
-    if (access === 'invited' && noteIds.includes('meta')) {
+    if (access === 'invited' && noteIds.some(isMetaDoc)) {
       return reply.status(403).send({ error: 'not_workspace_member' });
     }
 

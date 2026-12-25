@@ -3,7 +3,8 @@
 const { z } = require('zod');
 const persistence = require('../persistence/yjs');
 const { Device, NoteInvitation, WorkspaceMember } = require('../models');
-const { bindingIdAmong, resolveBindingIds } = require('../persistence/note-binding');
+const { bindingIdAmong, bindingIdForNote, findBindingWorkspaces, isMetaDoc, resolveBindingIds } = require('../persistence/note-binding');
+const { getStatus: getSyncWorkspaceStatus } = require('../repositories/syncWorkspaceState');
 const { audit } = require('../lib/audit');
 const { enqueue: emitWebhookEvent } = require('../lib/webhook-delivery');
 const { isFreePlan } = require('../lib/plans');
@@ -29,39 +30,10 @@ async function boundWorkspaces(noteIds) {
   const resolved = await resolveBindingIds(getPool(), noteIds);
   const baseOf = (id) => bindingIdAmong(id, resolved)
     ?? String(id).replace(CHUNK_SLOT_SUFFIX, '');
-  const { rows } = await getPool().query(
-    `WITH known_bindings AS (
-       SELECT workspace_id,
-              CASE
-                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
-                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
-              END AS note_id
-         FROM yjs_doc_updates
-        WHERE CASE
-                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
-                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
-              END = ANY($1::text[])
-       UNION
-       SELECT workspace_id,
-              CASE
-                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
-                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
-              END
-         FROM sync_document_state
-        WHERE CASE
-                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
-                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
-              END = ANY($1::text[])
-     )
-     SELECT note_id, array_agg(workspace_id ORDER BY workspace_id) AS workspace_ids
-       FROM known_bindings
-      GROUP BY note_id`,
-    [resolved]
-  );
+  const byBase = await findBindingWorkspaces(getPool(), resolved);
   // A healthy note has exactly one binding. If legacy/corrupt rows disagree,
   // preserve isolation by refusing to add it to either workspace.
   // Key by every id the caller sent, so a slot id resolves through its base.
-  const byBase = new Map(rows.map((row) => [row.note_id, row.workspace_ids]));
   const bound = new Map();
   for (const id of noteIds) {
     const owners = byBase.get(baseOf(id));
@@ -146,10 +118,8 @@ function validateUpdateKey(noteId, update, headerDeviceId) {
     console.error('[validateUpdateKey] seq mismatch: key has', logVal(match[4]), 'but update has', update.sequence);
     return false;
   }
-  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(update.data)) {
-    console.error('[validateUpdateKey] base64 regex failed for data length:', update.data?.length);
-    return false;
-  }
+  // No base64 regex: a `{4}*` group recurses per group and overflows the
+  // regex stack (500) on multi-MB data. The round-trip is the canonical check.
   if (Buffer.from(update.data, 'base64').toString('base64') !== update.data) {
     console.error('[validateUpdateKey] base64 round-trip failed');
     return false;
@@ -186,13 +156,12 @@ function summarizeStoredBatch(result) {
 // charset ([a-zA-Z0-9_-]); it mirrors `baseNoteId()` in the client's
 // chunking.js — keep the two in sync.
 const CHUNK_SLOT_SUFFIX = /_(c\d+|manifest)$/;
-const CHUNK_PREFIX = /^c_(.+)_(?:c\d+|manifest)$/;
 
+// Base-note resolution lives in `note-binding` (`bindingIdForNote`); `meta`
+// maps to itself here (callers skip it via `isMetaDoc`) instead of null.
 function baseNoteIdOf(noteId) {
   const id = String(noteId || '');
-  // New chunk slots are unambiguously prefixed; legacy suffix ids inherit
-  // their base until the client rebuild writes a `c_` slot.
-  return CHUNK_PREFIX.exec(id)?.[1] ?? id.replace(CHUNK_SLOT_SUFFIX, '');
+  return bindingIdForNote(id) ?? id;
 }
 
 async function invitedNoteIds(userId, noteIds) {
@@ -372,13 +341,32 @@ async function yjsSyncRoutes(app) {
     if (!await requirePaidWorkspaceOwner(req, reply, membership)) return;
     req.workspaceId = workspaceId;
 
+    // No new-client journal writes before initialization completes: rows pushed
+    // into an `empty`/`initializing` workspace poison peer state (checkpoints
+    // advance past undecryptable rows, seed gates misread them as already-synced).
+    // Older shipped clients predate this gate and rely on legacy pushes being
+    // accepted, so only requests advertising `x-sync-init-gate: 1` are refused.
+    // A missing state row counts as not initialized for gated clients: the claim
+    // path provisions it on first seed, and the owner device seeds before member
+    // devices push.
+    const initGated = req.headers['x-sync-init-gate'] === '1';
+    const syncState = await getSyncWorkspaceStatus(workspaceId);
+    if (initGated && (!syncState || syncState.status !== 'initialized')) {
+      // 503, not 409: older shipped clients treat any 409 as fatal and show a
+      // sync error banner; they already classify 5xx as transient backoff.
+      return reply.header('Retry-After', '5').status(503).send({
+        error: 'sync_not_initialized',
+        status: syncState?.status ?? 'missing',
+      });
+    }
+
     // First write wins: notes already living in another workspace are dropped
     // instead of duplicated (and instead of failing the whole batch).
     // The workspace meta doc is named 'meta' in every workspace, so the
     // first-write-wins note binding would pin it to whichever workspace wrote
     // first and silently reject the other workspaces' meta docs (no note list
-    // for their members). It is workspace-scoped, not a note: skip it.
-    const isMetaDoc = (noteId) => noteId === 'meta';
+    // for their members). It is workspace-scoped, not a note: skip it
+    // (`isMetaDoc` from `note-binding`, the one definition).
     // Chunk slots bind through their base note: a slot for a note living in
     // another workspace is dropped instead of squatting a binding here, and a
     // fresh slot lands in the same workspace as the base it derives from.
@@ -550,7 +538,10 @@ async function yjsSyncRoutes(app) {
         nextCheckpoint: page.nextCheckpoint,
         hasMore: page.hasMore,
       };
-      if (page.stale) entry.stale = true;
+      if (page.stale) {
+        entry.stale = true;
+        if (page.snapshotCovered) entry.snapshotCovered = page.snapshotCovered;
+      }
       response[noteId] = entry;
     }
     return reply.send({ notes: response });
@@ -634,4 +625,5 @@ async function yjsSyncRoutes(app) {
 module.exports = yjsSyncRoutes;
 module.exports.summarizeStoredBatch = summarizeStoredBatch;
 module.exports.requireNoteAccess = requireNoteAccess;
+module.exports.requirePaidWorkspaceOwner = requirePaidWorkspaceOwner;
 module.exports.getNoteAccessCacheKey = getNoteAccessCacheKey;

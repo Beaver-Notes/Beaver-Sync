@@ -32,15 +32,26 @@ async function listDocuments(workspaceId) {
   return rows;
 }
 
-async function getVaultKeyParams(workspaceId) {
+async function getVaultKeyParams(workspaceId, accountId = null) {
   const { rows } = await query(`
     SELECT id, owner_id, key_params_blob, created_at, updated_at
     FROM vault_key_params WHERE workspace_id = $1
   `, [workspaceId]);
-  return rows[0] ?? null;
+  if (rows[0]) return rows[0];
+  // Phase 2: one vault per account. Legacy workspaces predate per-workspace
+  // vault_key_params and only have the owner's account-scoped row; expose that
+  // fallback only to the workspace owner, never to an invited member/viewer.
+  if (!accountId) return null;
+  const { rows: accountRows } = await query(`
+    SELECT a.id, a.owner_id, a.key_params_blob, a.created_at, a.updated_at
+    FROM account_vault_key_params a
+    JOIN workspaces w ON w.owner_id = a.account_id
+    WHERE w.id = $1 AND w.owner_id = $2
+  `, [workspaceId, accountId]);
+  return accountRows[0] ?? null;
 }
 
-async function claimInitialization({ workspaceId, token, expiresAt, now }) {
+async function claimInitialization({ workspaceId, token, expiresAt, now, deviceId = null }) {
   // A workspace whose `sync_workspace_state` row was never provisioned (created
   // before every creation path wrote it, or lost to a partial restore) can never
   // claim: the UPDATE below matches no row and the route answers 409 for a
@@ -49,10 +60,14 @@ async function claimInitialization({ workspaceId, token, expiresAt, now }) {
   await createEmptyState(workspaceId, now);
   const result = await query(`
     UPDATE sync_workspace_state
-    SET status = 'initializing', initialization_token = $1, initialization_expires_at = $2, updated_at = $3
+    SET status = 'initializing', initialization_token = $1,
+        initialization_expires_at = $2, initialization_device_id = $5::text, updated_at = $3
     WHERE workspace_id = $4
-      AND (status = 'empty' OR (status = 'initializing' AND initialization_expires_at <= $5))
-  `, [token, expiresAt, now, workspaceId, now]);
+      AND (status = 'empty' OR (status = 'initializing' AND (
+        initialization_expires_at <= $3
+        OR ($5::text IS NOT NULL AND initialization_device_id = $5::text)
+      )))
+  `, [token, expiresAt, now, workspaceId, deviceId]);
   return result.rowCount > 0;
 }
 
@@ -62,6 +77,18 @@ async function getInitializationClaim(workspaceId) {
     FROM sync_workspace_state WHERE workspace_id = $1 AND status = 'initializing'
   `, [workspaceId]);
   return rows[0] ?? null;
+}
+
+// Lease heartbeat: the holder extends its own claim while seeding. Only a
+// live lease with the matching token renews; an expired lease is gone.
+async function renewInitializationClaim({ workspaceId, token, expiresAt, now }) {
+  const result = await query(`
+    UPDATE sync_workspace_state
+    SET initialization_expires_at = $1, updated_at = $2
+    WHERE workspace_id = $3 AND status = 'initializing'
+      AND initialization_token = $4 AND initialization_expires_at > $2
+  `, [expiresAt, now, workspaceId, token]);
+  return result.rowCount > 0;
 }
 
 // Atomic: validates the claim token, upserts document mappings, flips the
@@ -74,6 +101,7 @@ async function completeInitialization({ workspaceId, token, generation, document
       SELECT initialization_token, initialization_expires_at
       FROM sync_workspace_state
       WHERE workspace_id = $1 AND status = 'initializing'
+      FOR UPDATE
     `, [workspaceId]);
     const state = rows[0];
     if (!state || state.initialization_token !== token) return { error: 'invalid_token', purged: [] };
@@ -81,7 +109,9 @@ async function completeInitialization({ workspaceId, token, generation, document
 
     const bindingIds = await lockNoteBindings(client, documents.map((document) => document.noteId));
     const conflicts = await findNoteBindingConflicts(client, workspaceId, bindingIds);
-    if (conflicts.size > 0) return { error: 'note_workspace_mismatch', purged: [] };
+    if (conflicts.size > 0) {
+      return { error: 'note_workspace_mismatch', purged: [], conflictingNoteIds: [...conflicts].sort() };
+    }
 
     // Documents newly mapped to this workspace are becoming server-known here;
     // purge any collaboration row squatted while they were unpushed. The
@@ -130,12 +160,13 @@ async function completeInitialization({ workspaceId, token, generation, document
       `;
       await client.query(upsertSql, values);
     }
-    await client.query(`
+    const finished = await client.query(`
       UPDATE sync_workspace_state
       SET status = 'initialized', generation = $1, initialization_token = NULL,
-          initialization_expires_at = NULL, updated_at = $2
-      WHERE workspace_id = $3
-    `, [generation, now, workspaceId]);
+          initialization_expires_at = NULL, initialization_device_id = NULL, updated_at = $2
+      WHERE workspace_id = $3 AND status = 'initializing' AND initialization_token = $4
+    `, [generation, now, workspaceId, token]);
+    if (finished.rowCount !== 1) return { error: 'invalid_token', purged: [] };
     return { error: null, purged };
   });
 }
@@ -145,7 +176,7 @@ async function resetState({ workspaceId, now }) {
     await client.query(`
       UPDATE sync_workspace_state
       SET status = 'empty', generation = 0, initialization_token = NULL,
-          initialization_expires_at = NULL, updated_at = $1
+          initialization_expires_at = NULL, initialization_device_id = NULL, updated_at = $1
       WHERE workspace_id = $2
     `, [now, workspaceId]);
     await client.query('DELETE FROM sync_document_state WHERE workspace_id = $1', [workspaceId]);
@@ -171,6 +202,7 @@ module.exports = {
   getVaultKeyParams,
   claimInitialization,
   getInitializationClaim,
+  renewInitializationClaim,
   completeInitialization,
   resetState,
   listDownloadableSnapshots,

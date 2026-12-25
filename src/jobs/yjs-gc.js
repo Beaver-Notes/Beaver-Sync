@@ -65,6 +65,26 @@ async function resolveWorkspacePlan(workspaceId) {
 }
 
 async function compactNote(workspaceId, noteId, cutoffTs) {
+  // A promoted snapshot records the client checkpoint it covers; reclaim only
+  // those rows. Legacy snapshots without coverage stay untouched (the old
+  // conservative path below keeps its aged-row accounting for tests/alerts).
+  const stateRows = await query(
+    'SELECT snapshot_covered FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    [workspaceId, noteId]
+  );
+  let covered = null;
+  try {
+    covered = stateRows.rows[0]?.snapshot_covered
+      ? JSON.parse(stateRows.rows[0].snapshot_covered)
+      : null;
+  } catch {
+    // Malformed coverage is treated as absent; rows stay until a valid snapshot.
+  }
+  if (covered && typeof covered === 'object' && Object.keys(covered).length > 0) {
+    const { deleteUpdatesCovered } = require('../persistence/yjs-queries');
+    const res = await deleteUpdatesCovered(workspaceId, noteId, covered);
+    return { compacted: res.deleted, reclaimed: res.bytes };
+  }
   const { rows } = await query(
     'SELECT created_at FROM yjs_doc_updates WHERE workspace_id = $1 AND note_id = $2',
     [workspaceId, noteId]

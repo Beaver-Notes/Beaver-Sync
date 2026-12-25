@@ -148,6 +148,7 @@ test.before(async () => {
   await query(`INSERT INTO accounts (id, username, email_hmac, created_at, email_verified) VALUES ($1,$2,$3,$4,$5)`, ['e2e-viewer', 'e2e-viewer', 'e2e-viewer-hmac', new Date().toISOString(), true]);
   await query(`INSERT INTO accounts (id, username, email_hmac, created_at, email_verified) VALUES ($1,$2,$3,$4,$5)`, ['e2e-outsider', 'e2e-outsider', 'e2e-outsider-hmac', new Date().toISOString(), true]);
   await query(`INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1,$2,$3,$4)`, ['ws-e2e', 'e2e', 'e2e-owner', new Date().toISOString()]);
+  await query(`INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,NOW())`, ['ws-e2e']);
   await query(`INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,$3,$4)`, ['ws-e2e', 'e2e-owner', 'owner', new Date().toISOString()]);
   await query(`INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,$3,$4)`, ['ws-e2e', 'e2e-editor', 'editor', new Date().toISOString()]);
   await query(`INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,$3,$4)`, ['ws-e2e', 'e2e-viewer', 'viewer', new Date().toISOString()]);
@@ -157,6 +158,7 @@ test.before(async () => {
   await query(`INSERT INTO subscriptions (id, account_id, plan, status, storage_quota_bytes, storage_used_bytes, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7)`, ['e2e-outsider-sub','e2e-outsider','pro','active',1000000,0,new Date().toISOString()]);
   // foreign workspace for 03.3 regression
   await query(`INSERT INTO workspaces (id, name_encrypted, owner_id, created_at) VALUES ($1,$2,$3,$4)`, ['ws-foreign', 'foreign', 'e2e-outsider', new Date().toISOString()]);
+  await query(`INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,NOW())`, ['ws-foreign']);
   await query(`INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,$3,$4)`, ['ws-foreign', 'e2e-outsider', 'owner', new Date().toISOString()]);
   // note belonging: note-1 belongs to ws-e2e
   await query(`INSERT INTO sync_document_state (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, updated_at) VALUES ($1,$2,0,'',0,0,NOW())`, ['ws-e2e', 'note-1']);

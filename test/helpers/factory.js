@@ -44,6 +44,9 @@ async function makeAccount(tag) {
 }
 
 // Workspace owned by ownerId with an owner membership and a pro subscription.
+// Provisioned `initialized`: journal pushes are refused until initialization
+// completes, so fixtures model a seeded workspace by default. Tests that
+// exercise the pre-seed state insert their own `empty` row instead.
 async function seedWorkspace(id, ownerId, { nameEncrypted = 'name', plan = 'pro' } = {}) {
   const { query } = require('../../src/db');
   await query(
@@ -57,6 +60,10 @@ async function seedWorkspace(id, ownerId, { nameEncrypted = 'name', plan = 'pro'
   await query(
     'INSERT INTO subscriptions (id, account_id, plan, status, storage_quota_bytes, storage_used_bytes, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)',
     [`${ownerId}-sub`, ownerId, plan, 'active', 1000000, 0, NOW()]
+  );
+  await query(
+    'INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1, $2, $3, $4)',
+    [id, 'initialized', 1, NOW()]
   );
 }
 

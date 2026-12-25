@@ -15,7 +15,7 @@ process.env.EMAIL_HMAC_KEY = 'test-email-hmac-key-at-least-32-characters-long-e2
 process.env.LEGACY_AUTH_ENABLED = 'true';
 process.env.ENTERPRISE_MODE = 'false';
 
-const { close } = require('../src/db');
+const { close, query } = require('../src/db');
 const { setupTestDb, cleanTestDb } = require('./helpers/db');
 const { register, seedOrg } = require('./helpers/factory');
 const { buildApp } = require('../src/server');
@@ -312,6 +312,7 @@ test('free invited collaborator can sync a paid owner\u2019s workspace both ways
   const ws = await models.Workspace.create({ nameEncrypted: 'e', ownerId: owner.id, orgId: 'org-collab-sync', createdAt: new Date() });
   await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: owner.id, role: 'owner', createdAt: new Date() });
   await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: collaborator.id, role: 'editor', createdAt: new Date() });
+  await query("INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)", [ws.id, new Date().toISOString()]);
   const headers = {
     authorization: `Bearer ${signToken(collaborator.id)}`,
     'content-type': 'application/json',
@@ -348,6 +349,7 @@ test('an expired subscription may still pull a shared workspace; its push is ref
   const ws = await models.Workspace.create({ nameEncrypted: 'e', ownerId: owner.id, orgId: 'org-lapsed-collab', createdAt: new Date() });
   await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: owner.id, role: 'owner', createdAt: new Date() });
   await models.WorkspaceMember.create({ workspaceId: ws.id, accountId: collaborator.id, role: 'editor', createdAt: new Date() });
+  await query("INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)", [ws.id, new Date().toISOString()]);
 
   // A note id of its own: note bindings are first-write-wins across the whole
   // server, so reusing a plain 'n' would be dropped by an earlier test's binding.

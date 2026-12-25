@@ -32,6 +32,61 @@ function resolveCheckpoint(checkpoint) {
   return { devices, stale: false };
 }
 
+function parseSnapshotCovered(raw) {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// True when the client's pull checkpoint covers every device watermark the
+// latest snapshot supersedes. A client behind that watermark may have missed
+// journal rows the snapshot already replaced, so the server must tell it to
+// bootstrap the snapshot instead of silently returning an empty page.
+function checkpointCovers(clientCheckpoint, snapshotCovered) {
+  if (!snapshotCovered) return true;
+  const needed = Object.entries(snapshotCovered);
+  if (needed.length === 0) return true;
+  const have = clientCheckpoint && typeof clientCheckpoint === 'object' ? clientCheckpoint : {};
+  for (const [deviceId, target] of needed) {
+    const got = have[deviceId];
+    if (!got) return false;
+    const targetTs = Number(target?.ts);
+    const targetSeq = Number(target?.sequence);
+    const gotTs = Number(got.ts);
+    const gotSeq = Number(got.sequence);
+    if (![targetTs, targetSeq, gotTs, gotSeq].every(Number.isFinite)) return false;
+    if (!(gotTs > targetTs || (gotTs === targetTs && gotSeq >= targetSeq))) return false;
+  }
+  return true;
+}
+
+// Keep snapshot coverage monotonic: a later promotion (including an older
+// client that sends no coverage) must never erase a watermark whose journal
+// rows were already deleted, or stale pullers would stop being detected.
+function mergeSnapshotCovered(existingRaw, incoming) {
+  const merged = { ...(parseSnapshotCovered(existingRaw) || {}) };
+  if (typeof incoming === 'string') {
+    try { incoming = JSON.parse(incoming); } catch { incoming = null; }
+  }
+  if (incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+    for (const [deviceId, value] of Object.entries(incoming)) {
+      if (!deviceId || !value) continue;
+      const ts = Number(value.ts);
+      const sequence = Number(value.sequence);
+      if (!Number.isFinite(ts) || !Number.isFinite(sequence)) continue;
+      const old = merged[deviceId];
+      if (!old || ts > Number(old.ts) || (ts === Number(old.ts) && sequence > Number(old.sequence))) {
+        merged[deviceId] = { ts, sequence };
+      }
+    }
+  }
+  return Object.keys(merged).length > 0 ? JSON.stringify(merged) : null;
+}
+
 async function getWorkspaceSyncState(workspaceId) {
   const { rows } = await query('SELECT * FROM sync_workspace_state WHERE workspace_id = $1', [workspaceId]);
   const row = rows[0];
@@ -67,7 +122,16 @@ async function loadUpdatesAfter(workspaceId, noteId, checkpoint, limit, sinceTs 
   if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PULL_PAGE_SIZE) {
     throw new RangeError(`pull page size must be between 1 and ${MAX_PULL_PAGE_SIZE}`);
   }
-  const { devices, stale } = resolveCheckpoint(checkpoint);
+  let { devices, stale } = resolveCheckpoint(checkpoint);
+  const snapshotState = await query(
+    'SELECT snapshot_covered FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2',
+    [workspaceId, noteId]
+  );
+  const snapshotCovered = parseSnapshotCovered(snapshotState.rows[0]?.snapshot_covered);
+  if (snapshotCovered && !checkpointCovers(devices, snapshotCovered)) {
+    devices = {};
+    stale = true;
+  }
 
   const conditions = [];
   const params = [workspaceId, noteId];
@@ -146,6 +210,20 @@ async function loadUpdatesBatch(workspaceId, requests, sinceTs = 0) {
   if (pending.size > 0) {
     const pendingArr = [...pending.values()];
     const noteIdsArr = pendingArr.map((p) => p.noteId);
+    const coverageRows = await query(
+      'SELECT note_id, snapshot_covered FROM sync_document_state WHERE workspace_id = $1 AND note_id = ANY($2)',
+      [workspaceId, noteIdsArr]
+    );
+    const coveredByNote = new Map(
+      coverageRows.rows.map((row) => [row.note_id, parseSnapshotCovered(row.snapshot_covered)])
+    );
+    for (const entry of pendingArr) {
+      const covered = coveredByNote.get(entry.noteId);
+      if (covered && !checkpointCovers(entry.devices, covered)) {
+        entry.devices = {};
+        entry.stale = true;
+      }
+    }
     const checkpointsArr = pendingArr.map((p) => JSON.stringify(p.devices || {}));
     const limitsArr = pendingArr.map((p) => p.limit);
     const params = [noteIdsArr, workspaceId, checkpointsArr, limitsArr];
@@ -206,12 +284,16 @@ async function loadUpdatesBatch(workspaceId, requests, sinceTs = 0) {
           nextCheckpoint[row.deviceId] = { ts: row.ts, sequence: row.clock };
         }
       }
-      pages.set(noteId, {
+      const pageResult = {
         updates: page,
         nextCheckpoint: page.length ? nextCheckpoint : {},
         hasMore,
         stale: entry.stale,
-      });
+      };
+      if (entry.stale && coveredByNote.get(noteId)) {
+        pageResult.snapshotCovered = coveredByNote.get(noteId);
+      }
+      pages.set(noteId, pageResult);
     }
   }
 
@@ -347,31 +429,77 @@ async function promoteDocumentSyncState(workspaceId, noteId, expectedGeneration,
 // (snapshot_generation < new), so two devices compacting the same note
 // converge instead of one looping on a stale generation: an already
 // recorded equal-or-newer generation is an idempotent no-op.
-async function advanceDocumentSyncState(workspaceId, noteId, generation, key, snapshotTs, checkpoint) {
+async function advanceDocumentSyncState(workspaceId, noteId, generation, key, snapshotTs, checkpoint, covered = null, snapshotBytes = 0) {
   const now = new Date().toISOString();
   return transaction(async (client) => {
     const bindingIds = await lockNoteBindings(client, [noteId]);
     const conflicts = await findNoteBindingConflicts(client, workspaceId, bindingIds);
     const bindingId = bindingIdAmong(noteId, bindingIds);
-    if (conflicts.has(bindingId)) return { advanced: false, conflict: true };
+    if (conflicts.has(bindingId)) return { advanced: false, conflict: true, previousBytes: 0 };
 
-    const { rowCount } = await client.query(`
-      UPDATE sync_document_state
-      SET snapshot_generation = $1, snapshot_key = $2,
-          checkpoint_ts = COALESCE($3, checkpoint_ts),
-          checkpoint_sequence = COALESCE($4, checkpoint_sequence),
-          snapshot_ts = $5, updated_at = $6
-      WHERE workspace_id = $7 AND note_id = $8 AND snapshot_generation < $1
-    `, [generation, key, checkpoint?.ts ?? null, checkpoint?.sequence ?? null, snapshotTs ?? 0, now, workspaceId, noteId]);
-    if (rowCount === 1) return { advanced: true, conflict: false };
-    const { rowCount: insertCount } = await client.query(`
+    const prior = await client.query(
+      'SELECT snapshot_generation, snapshot_bytes, snapshot_covered FROM sync_document_state WHERE workspace_id = $1 AND note_id = $2 FOR UPDATE',
+      [workspaceId, noteId]
+    );
+    const existing = prior.rows[0];
+    const previousBytes = Number(existing?.snapshot_bytes ?? 0);
+    if (existing && Number(existing.snapshot_generation) >= generation) {
+      return { advanced: false, conflict: false, previousBytes };
+    }
+    const mergedCovered = mergeSnapshotCovered(existing?.snapshot_covered, covered);
+    if (existing) {
+      await client.query(`
+        UPDATE sync_document_state
+        SET snapshot_generation = $1, snapshot_key = $2,
+            checkpoint_ts = COALESCE($3, checkpoint_ts),
+            checkpoint_sequence = COALESCE($4, checkpoint_sequence),
+            snapshot_ts = $5, snapshot_covered = $9, snapshot_bytes = $10, updated_at = $6
+        WHERE workspace_id = $7 AND note_id = $8
+      `, [generation, key, checkpoint?.ts ?? null, checkpoint?.sequence ?? null, snapshotTs ?? 0, now, workspaceId, noteId, mergedCovered, snapshotBytes]);
+      return { advanced: true, conflict: false, previousBytes };
+    }
+    const inserted = await client.query(`
       INSERT INTO sync_document_state
-        (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, snapshot_ts, updated_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        (workspace_id, note_id, snapshot_generation, snapshot_key, checkpoint_ts, checkpoint_sequence, snapshot_ts, snapshot_covered, snapshot_bytes, updated_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       ON CONFLICT (workspace_id, note_id) DO NOTHING
-    `, [workspaceId, noteId, generation, key, checkpoint?.ts ?? 0, checkpoint?.sequence ?? 0, snapshotTs ?? 0, now]);
-    return { advanced: insertCount === 1, conflict: false };
+    `, [workspaceId, noteId, generation, key, checkpoint?.ts ?? 0, checkpoint?.sequence ?? 0, snapshotTs ?? 0, mergedCovered, snapshotBytes, now]);
+    return { advanced: (inserted.rowCount ?? 0) === 1, conflict: false, previousBytes };
   });
+}
+
+async function deleteUpdatesCovered(workspaceId, noteId, covered) {
+  const entries = Object.entries(covered || {}).filter(
+    ([deviceId, value]) => typeof deviceId === 'string' && deviceId.length > 0
+      && value && Number.isFinite(Number(value.ts)) && Number.isFinite(Number(value.sequence))
+  );
+  if (entries.length === 0) return { deleted: 0, bytes: 0 };
+  const conditions = entries.map((_, i) => `(device_id = $${i * 3 + 3} AND (ts < $${i * 3 + 4} OR (ts = $${i * 3 + 4} AND clock <= $${i * 3 + 5})))`);
+  const params = [workspaceId, noteId, ...entries.flatMap(([deviceId, value]) => [deviceId, Number(value.ts), Number(value.sequence)])];
+  const where = `workspace_id = $1 AND note_id = $2 AND (${conditions.join(' OR ')})`;
+  const bytesRows = await query(`SELECT COALESCE(SUM(octet_length(update_data)), 0)::bigint AS bytes FROM yjs_doc_updates WHERE ${where}`, params);
+  const result = await query(`DELETE FROM yjs_doc_updates WHERE ${where}`, params);
+  const bytes = Number(bytesRows.rows[0]?.bytes ?? 0);
+  if (bytes > 0) {
+    const ownerRows = await query(`
+      SELECT w.owner_id,
+             COALESCE(
+               (SELECT os.plan FROM org_subscriptions os WHERE os.org_id = w.org_id),
+               (SELECT s.plan FROM subscriptions s WHERE s.account_id = w.owner_id),
+               'free'
+             ) AS plan
+      FROM workspaces w WHERE w.id = $1
+    `, [workspaceId]);
+    const owner = ownerRows.rows[0];
+    if (owner) {
+      if (['team', 'enterprise'].includes(owner.plan)) {
+        await query('UPDATE workspaces SET storage_used_bytes = GREATEST(storage_used_bytes - $1, 0) WHERE id = $2', [bytes, workspaceId]);
+      } else {
+        await query('UPDATE subscriptions SET storage_used_bytes = GREATEST(storage_used_bytes - $1, 0) WHERE account_id = $2', [bytes, owner.owner_id]);
+      }
+    }
+  }
+  return { deleted: result.rowCount ?? 0, bytes };
 }
 
 async function deleteJournalRows(workspaceId, noteId, rows) {
@@ -413,6 +541,7 @@ module.exports = {
   updateDocumentSyncState,
   promoteDocumentSyncState,
   advanceDocumentSyncState,
+  deleteUpdatesCovered,
   deleteJournalRows,
   getUpdateCount,
   listNoteIds,

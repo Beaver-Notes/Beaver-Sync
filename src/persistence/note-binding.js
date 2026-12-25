@@ -13,6 +13,13 @@ function bindingIdForNote(noteId) {
   return base === 'meta' ? null : base;
 }
 
+// The workspace meta document is named 'meta' in EVERY workspace. It is
+// workspace-scoped, not a note: it never takes a workspace binding, and
+// paths that gate on bindings must skip it explicitly.
+function isMetaDoc(noteId) {
+  return noteId === 'meta';
+}
+
 // Literal-first resolution: an id that already has rows IS a note, even when it
 // ends in `_c5` / `_manifest` (note ids are nanoids, whose alphabet includes
 // `_`), and only an id with no rows is a chunk slot deriving from its base.
@@ -31,9 +38,11 @@ async function resolveBindingIds(client, noteIds) {
   const known = new Set(rows.map((r) => r.id));
   // A literal id with rows is a real note, even when it ends in `_c5`. New
   // `c_` slots resolve to their parent by prefix; legacy no-row ids inherit
-  // their base's binding (slot-inheritance semantics).
+  // their base's binding (slot-inheritance semantics). `meta` is named in
+  // every workspace, so it is workspace-scoped and never a binding id —
+  // the literal-known path must not resurrect it (bindingIdForNote drops it).
   const bases = ids.map((id) => (known.has(id) ? id : bindingIdForNote(id)));
-  return [...new Set(bases.filter(Boolean))].sort();
+  return [...new Set(bases.filter((id) => id && id !== 'meta'))].sort();
 }
 
 // Binding of one id given the already-resolved binding set: a literal id binds
@@ -52,31 +61,56 @@ async function lockNoteBindings(client, noteIds) {
   return bindingIds;
 }
 
-async function findNoteBindingConflicts(client, workspaceId, bindingIds) {
-  if (bindingIds.length === 0) return new Set();
+// The one binding lookup for every path (push route, journal persistence,
+// snapshot promote, initialize/complete): binding id -> workspace ids that
+// hold rows for it. Chunk-slot rows (`c_<base>_c<N>` / legacy `<base>_c<N>`)
+// resolve to their base here, in SQL, so callers never re-derive it.
+async function findBindingWorkspaces(client, bindingIds) {
+  if (bindingIds.length === 0) return new Map();
   const { rows } = await client.query(`
     WITH known_bindings AS (
-      SELECT workspace_id, regexp_replace(note_id, '_(c[0-9]+|manifest)$', '') AS note_id
-        FROM yjs_doc_updates
-       WHERE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '') = ANY($1::text[])
-      UNION
-      SELECT workspace_id, regexp_replace(note_id, '_(c[0-9]+|manifest)$', '') AS note_id
-        FROM sync_document_state
-       WHERE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '') = ANY($1::text[])
+      SELECT workspace_id,
+             CASE
+               WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+               ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+             END AS note_id
+         FROM yjs_doc_updates
+        WHERE CASE
+                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+              END = ANY($1::text[])
+       UNION
+      SELECT workspace_id,
+             CASE
+               WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+               ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+             END
+         FROM sync_document_state
+        WHERE CASE
+                WHEN note_id LIKE 'c\\_%' ESCAPE '\\' THEN regexp_replace(note_id, '^c_(.+)_(c[0-9]+|manifest)$', '\\1')
+                ELSE regexp_replace(note_id, '_(c[0-9]+|manifest)$', '')
+              END = ANY($1::text[])
     )
     SELECT note_id, array_agg(workspace_id ORDER BY workspace_id) AS workspace_ids
       FROM known_bindings
      GROUP BY note_id
   `, [bindingIds]);
-  return new Set(rows
-    .filter((row) => row.workspace_ids.length !== 1 || row.workspace_ids[0] !== workspaceId)
-    .map((row) => row.note_id));
+  return new Map(rows.map((row) => [row.note_id, row.workspace_ids]));
+}
+
+async function findNoteBindingConflicts(client, workspaceId, bindingIds) {
+  const bound = await findBindingWorkspaces(client, bindingIds);
+  return new Set([...bound.entries()]
+    .filter(([, workspaceIds]) => workspaceIds.length !== 1 || workspaceIds[0] !== workspaceId)
+    .map(([noteId]) => noteId));
 }
 
 module.exports = {
   bindingIdForNote,
   bindingIdAmong,
+  isMetaDoc,
   resolveBindingIds,
   lockNoteBindings,
+  findBindingWorkspaces,
   findNoteBindingConflicts,
 };

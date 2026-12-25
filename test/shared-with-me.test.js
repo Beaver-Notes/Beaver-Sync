@@ -44,6 +44,10 @@ async function seedWorkspace(tag, plan = 'pro') {
     'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1,$2,$3,$4)',
     [wsId, owner.id, 'owner', now]
   );
+  await query(
+    "INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)",
+    [wsId, now]
+  );
   return { owner, wsId };
 }
 

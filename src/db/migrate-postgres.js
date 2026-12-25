@@ -287,6 +287,16 @@ BEGIN
 END $$`);
       } catch {}
     }
+    // Initialization lease claimant: the same device may reclaim its own
+    // unexpired lease after a crash; another device still waits for expiry.
+    try { await query('ALTER TABLE sync_workspace_state ADD COLUMN IF NOT EXISTS initialization_device_id TEXT'); } catch {}
+    // Coverage checkpoint of the latest promoted snapshot; lets the server
+    // reclaim journal rows the snapshot supersedes and tell stale pullers to
+    // bootstrap that snapshot instead of silently missing deleted rows.
+    try { await query('ALTER TABLE sync_document_state ADD COLUMN IF NOT EXISTS snapshot_covered TEXT'); } catch {}
+    // Size of the current snapshot object in R2, metered against the workspace
+    // storage quota so arbitrary snapshot uploads cannot grow storage forever.
+    try { await query('ALTER TABLE sync_document_state ADD COLUMN IF NOT EXISTS snapshot_bytes BIGINT NOT NULL DEFAULT 0'); } catch {}
     // Redesign 2026: org-scoped workspace access matrix, invite lifecycle
     // metadata, org-scoped SSO configs and small JPEG avatars. All additive so
     // existing workspace SSO configs and legacy invites remain valid.
@@ -424,6 +434,66 @@ END $$`);
       )`);
     } catch {}
     try { await query('CREATE INDEX IF NOT EXISTS idx_account_deletions_purge ON account_deletions(purge_after)'); } catch {}
+    // Legacy production workspaces predate the initialize flow: they already
+    // carry journal rows or promoted snapshots while their state row is still
+    // 'empty'. Mark those initialized once so new clients can pull them; truly
+    // empty workspaces keep the normal seed/claim path. Idempotent.
+    // A workspace only accumulates cloud sync data when its owner is on a
+    // paid plan (or the workspace has a paid org). Free-owned snapshot rows
+    // left by the old unguarded snapshot-promote path are not migrated to
+    // initialized; they stay empty and are cleaned up separately.
+    await query(`
+      INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at)
+      SELECT DISTINCT src.workspace_id, 'initialized', 1, $1
+      FROM (
+        SELECT workspace_id FROM yjs_doc_updates
+        UNION
+        SELECT workspace_id FROM sync_document_state
+      ) src
+      JOIN workspaces w ON w.id = src.workspace_id
+      WHERE NOT EXISTS (
+        SELECT 1 FROM sync_workspace_state s WHERE s.workspace_id = src.workspace_id
+      )
+      AND (
+        EXISTS (
+          SELECT 1 FROM subscriptions sub
+          WHERE sub.account_id = w.owner_id AND sub.plan <> 'free'
+        )
+        OR EXISTS (
+          SELECT 1 FROM org_subscriptions os
+          WHERE os.org_id = w.org_id AND os.plan <> 'free'
+        )
+      )
+      ON CONFLICT (workspace_id) DO NOTHING
+    `, [new Date().toISOString()]);
+    await query(`
+      UPDATE sync_workspace_state s
+      SET status = 'initialized',
+          generation = GREATEST(s.generation, 1),
+          initialization_token = NULL,
+          initialization_expires_at = NULL,
+          initialization_device_id = NULL,
+          updated_at = $1
+      WHERE s.status = 'empty'
+        AND (
+          EXISTS (SELECT 1 FROM yjs_doc_updates u WHERE u.workspace_id = s.workspace_id)
+          OR EXISTS (SELECT 1 FROM sync_document_state d WHERE d.workspace_id = s.workspace_id)
+        )
+        AND EXISTS (
+          SELECT 1 FROM workspaces w
+          WHERE w.id = s.workspace_id
+            AND (
+              EXISTS (
+                SELECT 1 FROM subscriptions sub
+                WHERE sub.account_id = w.owner_id AND sub.plan <> 'free'
+              )
+              OR EXISTS (
+                SELECT 1 FROM org_subscriptions os
+                WHERE os.org_id = w.org_id AND os.plan <> 'free'
+              )
+            )
+        )
+    `, [new Date().toISOString()]);
   } finally {
     try {
       await lockClient.query('SELECT pg_advisory_unlock($1)', [SCHEMA_ADVISORY_LOCK_KEY]);

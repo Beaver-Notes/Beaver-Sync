@@ -487,6 +487,7 @@ CREATE TABLE IF NOT EXISTS sync_workspace_state (
   generation BIGINT NOT NULL DEFAULT 0,
   initialization_token TEXT,
   initialization_expires_at TEXT,
+  initialization_device_id TEXT,
   updated_at TEXT NOT NULL
 );
 
@@ -495,6 +496,8 @@ CREATE TABLE IF NOT EXISTS sync_document_state (
   note_id TEXT NOT NULL,
   snapshot_generation BIGINT NOT NULL DEFAULT 0,
   snapshot_key TEXT,
+  snapshot_covered TEXT,
+  snapshot_bytes BIGINT NOT NULL DEFAULT 0,
   snapshot_ts BIGINT NOT NULL DEFAULT 0,
   checkpoint_ts BIGINT NOT NULL DEFAULT 0,
   checkpoint_sequence BIGINT NOT NULL DEFAULT 0,
@@ -612,6 +615,8 @@ CREATE TABLE IF NOT EXISTS asset_reservations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_asset_reservations_account ON asset_reservations(account_id, status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_asset_reservations_account_key ON asset_reservations(account_id, status, asset_key);
+CREATE INDEX IF NOT EXISTS idx_asset_reservations_workspace_key ON asset_reservations(workspace_id, status, asset_key);
 CREATE INDEX IF NOT EXISTS idx_asset_reservations_expires ON asset_reservations(expires_at) WHERE status = 'pending';
 
 
