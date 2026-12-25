@@ -422,6 +422,16 @@ async function buildApp() {
     app.log.warn({ err: err.message }, '[asset-gc] scheduler init failed (non-fatal)');
   }
 
+  // Lightweight expired presign-reservation reaper — on by default (5 min),
+  // index-only + free DeleteObject, no R2 ListObjects. Reclaims abandoned
+  // direct-to-R2 uploads so quota cannot be cycled into unbounded storage.
+  try {
+    const { startAssetReservationReaper } = require('./jobs/asset-reservation-reaper');
+    startAssetReservationReaper(app);
+  } catch (err) {
+    app.log.warn({ err: err.message }, '[asset-reservation-reaper] scheduler init failed (non-fatal)');
+  }
+
   return app;
 }
 

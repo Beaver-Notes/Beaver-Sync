@@ -386,12 +386,19 @@ async function presignGet(key, expiresInSeconds = 300) {
 /**
  * Generate a pre-signed URL for direct client upload.
  */
-async function presignPut(key, contentType, expiresInSeconds = 300) {
-  const cmd = new PutObjectCommand({
+async function presignPut(key, contentType, expiresInSeconds = 300, contentLength = null) {
+  const input = {
     Bucket: BUCKET,
     Key: key,
     ContentType: contentType,
-  });
+  };
+  // Signing content-length makes the presigned PUT accept exactly this many
+  // bytes: an uploader cannot declare a tiny size for quota and then PUT 100 MB
+  // directly to R2. Callers that need an arbitrary size omit it.
+  if (Number.isFinite(contentLength) && contentLength > 0) {
+    input.ContentLength = Math.floor(contentLength);
+  }
+  const cmd = new PutObjectCommand(input);
   return getSignedUrl(r2Public, cmd, { expiresIn: expiresInSeconds });
 }
 

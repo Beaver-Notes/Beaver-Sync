@@ -2,11 +2,11 @@
 
 const r2 = require('../services/r2');
 const { storageConfig } = require('../services/r2');
-const { Subscription, Workspace } = require('../models');
 const { mapWithConcurrency } = require('../lib/concurrency');
 const { isValidAssetKey, ASSET_UPLOAD_CONCURRENCY, MAX_ASSET_SIZE_BYTES, assetStoreKey, resolveAssetLocation, decodeAssetKey } = require('./assets-shared');
 const { reserveForPresign, confirmReservations } = require('../db/asset-reservations');
 const { requireWorkspaceWriter } = require('../middleware/org');
+const { query } = require('../db/postgres');
 
 async function registerAssetPresignRoutes(app, protect) {
   app.post('/presign-batch', {
@@ -53,20 +53,51 @@ async function registerAssetPresignRoutes(app, protect) {
     // Clients should send sizes array parallel to keys or object mapping key->size for accurate quota preflight.
     const validKeys = keys.filter((k) => k && isValidAssetKey(k));
     const sizeMap = new Map();
+    // Presign needs the exact declared size: it is both the quota reservation
+    // and the signed Content-Length of the direct-to-R2 PUT. A missing or
+    // non-positive size would otherwise let a caller reserve 1 byte and upload
+    // up to 100 MB per URL, so refuse the batch instead of guessing.
+    const declaredSize = (raw) => {
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), MAX_ASSET_SIZE_BYTES) : null;
+    };
     if (Array.isArray(sizes) && sizes.length === keys.length) {
       keys.forEach((k, i) => {
-        const raw = Number(sizes[i]);
-        const capped = Number.isFinite(raw) ? Math.max(0, Math.min(raw, MAX_ASSET_SIZE_BYTES)) : 0;
-        if (k && isValidAssetKey(k)) sizeMap.set(k, capped);
+        if (k && isValidAssetKey(k)) {
+          const n = declaredSize(sizes[i]);
+          if (n !== null) sizeMap.set(k, n);
+        }
       });
     } else if (sizes && typeof sizes === 'object' && !Array.isArray(sizes)) {
       for (const k of validKeys) {
-        const raw = Number(sizes[k]);
-        const capped = Number.isFinite(raw) ? Math.max(0, Math.min(raw, MAX_ASSET_SIZE_BYTES)) : 0;
-        sizeMap.set(k, capped);
+        const n = declaredSize(sizes[k]);
+        if (n !== null) sizeMap.set(k, n);
       }
-    } else {
-      for (const k of validKeys) sizeMap.set(k, 0);
+    }
+    if (validKeys.some((k) => !sizeMap.has(k))) {
+      return reply.status(400).send({
+        error: 'invalid_sizes',
+        message: 'Every presigned upload key needs a positive size up to the per-asset maximum.',
+      });
+    }
+
+    // Presigned PUT is for new objects only. Reusing a confirmed key would let
+    // a presigned URL overwrite an existing object outside the versioned PUT
+    // path (no ledger bump, no conflict check, arbitrary content-length).
+    if (validKeys.length > 0) {
+      const { rows: confirmedRows } = await query(
+        workspaceId
+          ? 'SELECT asset_key FROM asset_reservations WHERE status = $1 AND workspace_id = $2 AND asset_key = ANY($3::text[])'
+          : 'SELECT asset_key FROM asset_reservations WHERE status = $1 AND account_id = $2 AND workspace_id IS NULL AND asset_key = ANY($3::text[])',
+        ['confirmed', workspaceId || req.userId, validKeys]
+      );
+      if (confirmedRows.length > 0) {
+        return reply.status(409).send({
+          error: 'asset_exists',
+          message: 'Presigned upload is only for new assets; use PUT /assets/:key to replace an existing asset.',
+          keys: confirmedRows.map((r) => r.asset_key),
+        });
+      }
     }
 
     // Quota preflight with advisory-lock to prevent concurrent overcommit (N parallel presigns).
@@ -122,7 +153,8 @@ async function registerAssetPresignRoutes(app, protect) {
       const presignPromises = keys.map((assetKey) => {
         if (!assetKey || !isValidAssetKey(assetKey)) return Promise.resolve(null);
         const key = assetStoreKey(req.userId, assetKey, workspaceId);
-        return r2.presignPut(key, 'application/octet-stream', PRESIGN_TTL)
+        const size = sizeMap.get(assetKey);
+        return r2.presignPut(key, 'application/octet-stream', PRESIGN_TTL, size)
           .then((url) => ({ assetKey, url }))
           .catch((err) => {
             console.warn('[assets] presign failed:', assetKey, err.message);
@@ -232,40 +264,28 @@ async function registerAssetPresignRoutes(app, protect) {
       }
     }
 
-    // Reservation finalization: pending->confirmed, idempotent. Also handles legacy (no prior reservation).
+    // Reservation finalization is atomic with the quota check and ledger credit:
+    // a failed quota check must not leave the reservation confirmed while the
+    // used-bytes counter stayed unchanged.
     let totalSizeBytes = 0;
     let confirmed = 0;
     if (verified > 0) {
       try {
         const verifiedKeys = Array.from(sizeByKey.keys());
         const result = await confirmReservations({ accountId: req.userId, workspaceId, keys: verifiedKeys, sizeByKey });
+        if (result.ok === false) {
+          return reply.status(507).send({
+            error: 'storage_quota_exceeded',
+            message: 'Storage quota exceeded at confirm time.',
+            storageUsedBytes: result.used,
+            storageQuotaBytes: result.quota,
+          });
+        }
         confirmed = result.confirmed;
         totalSizeBytes = result.totalSizeBytes;
       } catch (err) {
         console.warn('[assets] confirm reservation failed:', err.message);
-        // Fallback: sum sizes directly (fail open for accounting)
-        for (const v of sizeByKey.values()) totalSizeBytes += v;
-      }
-    }
-
-    if (totalSizeBytes > 0) {
-      const { query } = require('../db/postgres');
-      const { resolveQuotaAndUsed } = require('../db/asset-reservations');
-      const { quota } = await resolveQuotaAndUsed(req.userId, workspaceId, null);
-      if (quota !== Number.MAX_SAFE_INTEGER) {
-        let res;
-        if (workspaceId) {
-          res = await query('UPDATE workspaces SET storage_used_bytes = storage_used_bytes + $1 WHERE id=$2 AND storage_used_bytes + $1 <= $3', [totalSizeBytes, workspaceId, quota]);
-        } else {
-          res = await query('UPDATE subscriptions SET storage_used_bytes = storage_used_bytes + $1 WHERE account_id=$2 AND storage_used_bytes + $1 <= $3', [totalSizeBytes, req.userId, quota]);
-        }
-        if (!res || res.rowCount !== 1) {
-          return reply.status(507).send({ error: 'storage_quota_exceeded', message: 'Storage quota exceeded at confirm time.' });
-        }
-      } else if (workspaceId) {
-        await Workspace.updateOne({ _id: workspaceId }, { $inc: { storageUsedBytes: totalSizeBytes } });
-      } else {
-        await Subscription.updateOne({ accountId: req.userId }, { $inc: { storageUsedBytes: totalSizeBytes } });
+        return reply.status(503).send({ error: 'storage_unavailable', message: 'Storage accounting is temporarily unavailable.' });
       }
     }
     return reply.send({ verified, total: keys.length, sizeBytes: totalSizeBytes, confirmed });

@@ -35,6 +35,7 @@ function stubR2() {
     const v = store.get(key);
     return v ? { sizeBytes: v.sizeBytes } : null;
   };
+  r2.del = async (key) => { store.delete(key); };
   // helper to inject object as if uploaded via presigned URL
   r2.__store = store;
   r2.__inject = (key, size) => store.set(key, { sizeBytes: size, body: Buffer.alloc(size) });
@@ -146,12 +147,14 @@ test('reap frees expired reservation', async () => {
   // Create a reservation that will be expired manually
   const res = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['orphan1'], sizes: [800] } });
   assert.equal(res.statusCode, 200);
+  r2.__inject(`${acct}/assets/orphan1`, 800);
 
   // Expire it
   await query(`UPDATE asset_reservations SET expires_at = NOW() - INTERVAL '2 hours' WHERE account_id=$1`, [acct]);
   const { reapExpiredReservations } = require('../src/db/asset-reservations');
   const reaped = await reapExpiredReservations();
   assert.ok(reaped >= 1, `should reap at least 1 got ${reaped}`);
+  assert.equal(r2.__store.has(`${acct}/assets/orphan1`), false, 'abandoned presign object must be deleted from R2');
 
   // Now same size should succeed again (pending cleared)
   const res2 = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['orphan2'], sizes: [800] } });
@@ -167,6 +170,33 @@ test('reap frees expired reservation', async () => {
   const res3 = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['orphan3'], sizes: [800] } });
   assert.equal(res3.statusCode, 200);
 
+  await app.close();
+});
+
+test('reaper keeps the reservation row when R2 delete fails so it retries', async () => {
+  await cleanTestDb();
+  const acct = `acct-reap-retry-${crypto.randomUUID().slice(0, 6)}`;
+  await createAccountWithQuota(acct, 'pro', 1000);
+  const app = await buildApp();
+  const headers = await authHeaders(acct);
+  const res = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['retry1'], sizes: [800] } });
+  assert.equal(res.statusCode, 200, res.body);
+  await query(`UPDATE asset_reservations SET expires_at = NOW() - INTERVAL '2 hours' WHERE account_id=$1`, [acct]);
+  const { reapExpiredReservations } = require('../src/db/asset-reservations');
+  const origDel = r2.del;
+  r2.del = async () => { throw new Error('storage down'); };
+  try {
+    const reaped = await reapExpiredReservations();
+    assert.equal(reaped, 0);
+    const rows = (await query("SELECT status FROM asset_reservations WHERE account_id=$1 AND asset_key='retry1'", [acct])).rows;
+    assert.deepEqual(rows.map((r) => r.status), ['pending'], 'failed delete keeps row for retry');
+  } finally {
+    r2.del = origDel;
+  }
+  const reaped2 = await reapExpiredReservations();
+  assert.ok(reaped2 >= 1);
+  const rows2 = (await query("SELECT 1 FROM asset_reservations WHERE account_id=$1 AND asset_key='retry1'", [acct])).rows;
+  assert.equal(rows2.length, 0);
   await app.close();
 });
 
@@ -191,10 +221,10 @@ test('parallel presigns respect combined cap', async () => {
   await app.close();
 });
 
-test('sizes capped and missing sizes default to 0', async () => {
+test('sizes capped at the per-asset maximum and missing sizes rejected', async () => {
   await cleanTestDb();
   const acct = `acct-presign-cap-${crypto.randomUUID().slice(0, 6)}`;
-  await createAccountWithQuota(acct, 'pro', 200_000_000);
+  await createAccountWithQuota(acct, 'pro', 500_000_000);
   const app = await buildApp();
   const headers = await authHeaders(acct);
 
@@ -206,10 +236,50 @@ test('sizes capped and missing sizes default to 0', async () => {
   const { MAX_ASSET_SIZE_BYTES } = require('../src/routes/assets-shared');
   assert.equal(Number(row.size_bytes), MAX_ASSET_SIZE_BYTES, 'size should be capped at MAX');
 
-  // Missing sizes -> 0 reservation (legacy)
+  // Missing/zero sizes are rejected: the size is signed into the PUT URL.
   const res2 = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['nosize1'] } });
-  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.statusCode, 400, res2.body);
+  assert.equal(res2.json().error, 'invalid_sizes');
+  const res0 = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['zerosize'], sizes: [0] } });
+  assert.equal(res0.statusCode, 400, res0.body);
 
+  await app.close();
+});
+
+test('presign refuses to hand out an upload URL for an already-confirmed key', async () => {
+  await cleanTestDb();
+  const acct = `acct-presign-exists-${crypto.randomUUID().slice(0, 6)}`;
+  await createAccountWithQuota(acct, 'pro', 100_000);
+  const app = await buildApp();
+  const headers = await authHeaders(acct);
+  const now = new Date().toISOString();
+  await query(
+    `INSERT INTO asset_reservations (id, account_id, workspace_id, asset_key, size_bytes, status, expires_at, created_at)
+     VALUES ($1,$2,NULL,$3,10,'confirmed',$4,$4)`,
+    [crypto.randomUUID(), acct, 'existing-key', now]
+  );
+  const res = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['existing-key'], sizes: [10] } });
+  assert.equal(res.statusCode, 409, res.body);
+  assert.equal(res.json().error, 'asset_exists');
+  await app.close();
+});
+
+test('confirm-seed refuses over-quota upload without confirming or crediting it', async () => {
+  await cleanTestDb();
+  const acct = `acct-confirm-quota-${crypto.randomUUID().slice(0, 6)}`;
+  await createAccountWithQuota(acct, 'pro', 1000);
+  const app = await buildApp();
+  const headers = await authHeaders(acct);
+  const presign = await app.inject({ method: 'POST', url: '/assets/presign-batch', headers, payload: { keys: ['overq'], sizes: [800] } });
+  assert.equal(presign.statusCode, 200, presign.body);
+  r2.__inject(`${acct}/assets/overq`, 800);
+  await query('UPDATE subscriptions SET storage_used_bytes = 500 WHERE account_id=$1', [acct]);
+  const confirm = await app.inject({ method: 'POST', url: '/assets/confirm-seed', headers, payload: { keys: ['overq'] } });
+  assert.equal(confirm.statusCode, 507, confirm.body);
+  const rows = (await query("SELECT status FROM asset_reservations WHERE account_id=$1 AND asset_key='overq'", [acct])).rows;
+  assert.deepEqual(rows.map((r) => r.status), ['pending'], 'failed confirm leaves the reservation pending for reaping');
+  const sub = (await query('SELECT storage_used_bytes FROM subscriptions WHERE account_id=$1', [acct])).rows[0];
+  assert.equal(Number(sub.storage_used_bytes), 500, 'failed confirm must not credit storage');
   await app.close();
 });
 
@@ -335,6 +405,65 @@ test('batch-uploaded workspace assets debit the workspace ledger on delete', asy
   }
 });
 
+test('same asset key with different bytes replaces the object and advances the manifest version', async () => {
+  await cleanTestDb();
+  const acct = `acct-asset-conflict-${crypto.randomUUID().slice(0, 6)}`;
+  await createAccountWithQuota(acct, 'pro', 100_000);
+  const app = await buildApp();
+  const headers = await authHeaders(acct);
+  const objects = new Map();
+  const originals = { put: r2.put, stat: r2.stat, get: r2.get, del: r2.del };
+  r2.put = async (key, body) => { objects.set(key, Buffer.from(body)); };
+  r2.stat = async (key) => objects.has(key) ? { sizeBytes: objects.get(key).length } : null;
+  r2.get = async (key) => objects.get(key) ?? null;
+  r2.del = async (key) => { objects.delete(key); };
+  try {
+    const assetKey = 'assets--conflict-note--a.png';
+    const first = await app.inject({
+      method: 'PUT',
+      url: `/assets/${encodeURIComponent(assetKey)}`,
+      headers: { ...headers, 'content-type': 'application/octet-stream' },
+      payload: Buffer.from('first-version'),
+    });
+    assert.equal(first.statusCode, 201, first.body);
+    const v1 = first.json().version;
+    assert.ok(v1 > 0);
+
+    const same = await app.inject({
+      method: 'PUT',
+      url: `/assets/${encodeURIComponent(assetKey)}`,
+      headers: { ...headers, 'content-type': 'application/octet-stream' },
+      payload: Buffer.from('first-version'),
+    });
+    assert.equal(same.statusCode, 200, same.body);
+    assert.equal(same.json().status, 'already_exists');
+    assert.equal(same.json().version, v1, 'identical retry does not bump the version');
+
+    const second = await app.inject({
+      method: 'PUT',
+      url: `/assets/${encodeURIComponent(assetKey)}`,
+      headers: { ...headers, 'content-type': 'application/octet-stream' },
+      payload: Buffer.from('second-version-longer'),
+    });
+    assert.equal(second.statusCode, 200, second.body);
+    assert.equal(second.json().status, 'updated');
+    assert.ok(second.json().version > v1, 'replacement advances the version');
+    assert.equal(objects.get(`${acct}/assets/${assetKey}`).toString(), 'second-version-longer');
+
+    const listing = await app.inject({ method: 'GET', url: '/assets', headers });
+    assert.equal(listing.statusCode, 200, listing.body);
+    const entry = listing.json().assets.find((a) => a.key === assetKey);
+    assert.ok(entry, 'manifest lists the asset');
+    assert.equal(entry.version, second.json().version);
+    assert.equal(entry.sizeBytes, 'second-version-longer'.length);
+    const sub = (await query('SELECT storage_used_bytes FROM subscriptions WHERE account_id=$1', [acct])).rows[0];
+    assert.equal(Number(sub.storage_used_bytes), 'second-version-longer'.length, 'ledger tracks the replacement size');
+  } finally {
+    Object.assign(r2, originals);
+    await app.close();
+  }
+});
+
 test('asset key validation accepts client filenames and rejects traversal', () => {
   const { isValidAssetKey } = require('../src/routes/assets-shared');
 
@@ -369,26 +498,28 @@ test('asset listing is account-global; workspaceId no longer filters', async () 
   const headers = await authHeaders(acct);
   const opaque = 'assets--' + crypto.randomBytes(80).toString('base64url');
   const legacy = 'assets--ws-1--n1--a.png';
-  const origList = r2.listKeys;
-  r2.listKeys = async () => [`${acct}/assets/${opaque}`, `${acct}/assets/${legacy}`];
-  try {
-    const res = await app.inject({
-      method: 'GET',
-      url: '/assets?workspaceId=ws-1',
-      headers,
-    });
-    assert.equal(res.statusCode, 200, res.body);
-    // Opaque keys cannot be scoped server-side, so the account-global list is
-    // returned; the client decrypts and filters. The legacy key is also present.
-    assert.deepEqual(
-      JSON.parse(res.body).keys.sort(),
-      [opaque, legacy].sort(),
-      'workspaceId must not silently drop opaque keys'
+  const now = new Date().toISOString();
+  for (const [key, workspaceId] of [[opaque, null], [legacy, null]]) {
+    await query(
+      `INSERT INTO asset_reservations (id, account_id, workspace_id, asset_key, size_bytes, status, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, 10, 'confirmed', $5, $5)`,
+      [crypto.randomUUID(), acct, workspaceId, key, now]
     );
-  } finally {
-    r2.listKeys = origList;
-    await app.close();
   }
+  const res = await app.inject({
+    method: 'GET',
+    url: '/assets?workspaceId=ws-1',
+    headers,
+  });
+  assert.equal(res.statusCode, 200, res.body);
+  // Opaque keys cannot be scoped server-side, so the account-global list is
+  // returned; the client decrypts and filters. The legacy key is also present.
+  assert.deepEqual(
+    JSON.parse(res.body).keys.sort(),
+    [opaque, legacy].sort(),
+    'workspaceId must not silently drop opaque keys'
+  );
+  await app.close();
 });
 
 test('asset delete debits the same workspace ledger the upload credited', async () => {

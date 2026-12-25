@@ -242,6 +242,10 @@ test('two accounts share a note key: envelope fan-out, v6 pull, history, assets'
     'INSERT INTO workspace_members (workspace_id, account_id, role, created_at) VALUES ($1, $2, $3, $4)',
     [wsId, alice.id, 'owner', new Date().toISOString()]
   );
+  await query(
+    "INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at) VALUES ($1,'initialized',1,$2)",
+    [wsId, new Date().toISOString()]
+  );
 
   const invite = await json(app, aliceHeaders, 'POST', `/workspaces/${wsId}/members`, { email: bobEmail });
   assert.equal(invite.statusCode, 201, invite.body);
@@ -634,6 +638,13 @@ test('vault-unlocked owner resolves workspace key; invited editor edits with not
     recipients: [{ userId: owner.id, deviceId: 'owner-laptop', wrappedKey: JSON.stringify(await wrapForRecipient(ownerKp.pk, WORKSPACE_KEY)) }],
   });
   assert.equal(seedWs.statusCode, 201, seedWs.body);
+  // Owner device seeded the workspace (pushes are refused until initialized).
+  await query(
+    `INSERT INTO sync_workspace_state (workspace_id, status, generation, updated_at)
+     VALUES ($1, 'initialized', 1, $2)
+     ON CONFLICT (workspace_id) DO UPDATE SET status = 'initialized', generation = 1, updated_at = EXCLUDED.updated_at`,
+    [wsId, now]
+  );
   const ownerWorkspaces = await json(app, ownerHeaders, 'GET', '/workspaces');
   const ownerWorkspace = ownerWorkspaces.json().workspaces.find((w) => w.id === wsId);
   const ownerWsEnvelope = ownerWorkspace.wrappedKeys.find((e) => e.deviceId === 'owner-laptop');

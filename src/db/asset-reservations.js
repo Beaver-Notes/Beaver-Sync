@@ -6,6 +6,11 @@ const { getQuotaBytes } = require('../lib/plans');
 const { isEnterpriseMode } = require('../lib/license');
 
 const RESERVATION_TTL_SECONDS = 3600;
+// Expired pending reservations keep blocking quota and their uploaded object
+// stays alive for this grace window before the reaper deletes it. Covers a
+// confirm arriving just after the presign TTL and prevents cycling a batch
+// through expiry to multiply orphaned R2 objects.
+const PENDING_REAP_GRACE_SECONDS = 600;
 const ASSET_RESERVATION_ADVISORY_KEY = 930746;
 
 function hashAccountId(accountId) {
@@ -24,11 +29,11 @@ async function sumPendingForAccount(accountId, workspaceId, client) {
   let sql;
   let params;
   if (workspaceId) {
-    sql = `SELECT COALESCE(SUM(size_bytes),0)::bigint AS total FROM asset_reservations WHERE account_id=$1 AND workspace_id=$2 AND status='pending' AND expires_at > NOW()`;
-    params = [accountId, workspaceId];
+    sql = `SELECT COALESCE(SUM(size_bytes),0)::bigint AS total FROM asset_reservations WHERE account_id=$1 AND workspace_id=$2 AND status='pending' AND expires_at > NOW() - ($3 || ' seconds')::interval`;
+    params = [accountId, workspaceId, String(PENDING_REAP_GRACE_SECONDS)];
   } else {
-    sql = `SELECT COALESCE(SUM(size_bytes),0)::bigint AS total FROM asset_reservations WHERE account_id=$1 AND workspace_id IS NULL AND status='pending' AND expires_at > NOW()`;
-    params = [accountId];
+    sql = `SELECT COALESCE(SUM(size_bytes),0)::bigint AS total FROM asset_reservations WHERE account_id=$1 AND workspace_id IS NULL AND status='pending' AND expires_at > NOW() - ($2 || ' seconds')::interval`;
+    params = [accountId, String(PENDING_REAP_GRACE_SECONDS)];
   }
   const { rows } = await q(sql, params);
   return Number(rows[0]?.total ?? 0);
@@ -44,9 +49,13 @@ async function resolveQuotaAndUsed(accountId, workspaceId, client) {
     const { rows: wsRows } = await q('SELECT org_id, storage_used_bytes FROM workspaces WHERE id=$1', [workspaceId]);
     const ws = wsRows[0];
     if (ws) {
-      // Resolve plan: prefer org subscription if member, else personal
+      // Resolve plan: prefer org subscription if member, else the workspace
+      // owner's personal subscription (a free invited collaborator on a paid
+      // owner's workspace is metered against the owner's plan, not their own).
       let plan = 'free';
       let seats = 1;
+      const wsOwnerRows = await q('SELECT owner_id FROM workspaces WHERE id=$1', [workspaceId]);
+      const wsOwnerId = wsOwnerRows.rows[0]?.owner_id ?? null;
       if (ws.org_id) {
         const { rows: orgSubRows } = await q('SELECT plan, seats FROM org_subscriptions WHERE org_id=$1', [ws.org_id]);
         const orgSub = orgSubRows[0];
@@ -64,7 +73,8 @@ async function resolveQuotaAndUsed(accountId, workspaceId, client) {
         }
       }
       if (plan === 'free') {
-        const { rows: subRows } = await q('SELECT plan FROM subscriptions WHERE account_id=$1', [accountId]);
+        const ownerAccount = wsOwnerId || accountId;
+        const { rows: subRows } = await q('SELECT plan FROM subscriptions WHERE account_id=$1', [ownerAccount]);
         if (subRows[0]?.plan) plan = subRows[0].plan;
       }
       // Check PLAN_OVERRIDE parity (non-prod)
@@ -173,73 +183,146 @@ async function reserveForPresign({ accountId, workspaceId, items }) {
  * Idempotent: second call for same keys is no-op.
  */
 async function confirmReservations({ accountId, workspaceId, keys, sizeByKey }) {
-  // sizeByKey: Map assetKey -> sizeBytes (from r2.stat)
-  let confirmed = 0;
-  let totalSizeBytes = 0;
-  for (const assetKey of keys) {
-    const sizeBytes = sizeByKey.get(assetKey);
-    if (sizeBytes == null) continue;
-    // Try to transition pending->confirmed for this key (most recent pending)
-    const { rowCount } = await query(
-      `UPDATE asset_reservations SET status='confirmed' WHERE id IN (
-         SELECT id FROM asset_reservations WHERE account_id=$1 AND asset_key=$2 AND status='pending' AND expires_at > NOW() ${workspaceId ? 'AND workspace_id=$3' : 'AND workspace_id IS NULL'} ORDER BY created_at DESC LIMIT 1
-       )`,
-      workspaceId ? [accountId, assetKey, workspaceId] : [accountId, assetKey]
-    );
-    if (rowCount > 0) {
-      confirmed++;
-      totalSizeBytes += sizeBytes;
-    } else {
-      // Check if already confirmed (idempotent retry) -> skip accounting to avoid double-count
-      const { rows } = await query(
-        `SELECT 1 FROM asset_reservations WHERE account_id=$1 AND asset_key=$2 AND status='confirmed' LIMIT 1`,
-        [accountId, assetKey]
+  return transaction(async (client) => {
+    await advisoryLock(client, accountId);
+    const { quota, used } = await resolveQuotaAndUsed(accountId, workspaceId, client);
+    const ws = workspaceId || null;
+    const scopeSql = ws ? 'workspace_id=$2' : 'account_id=$2 AND workspace_id IS NULL';
+    const scopeParam = ws ? ws : accountId;
+    const toConfirm = [];
+    const toInsert = [];
+    let newTotal = 0;
+
+    for (const assetKey of keys) {
+      const sizeBytes = sizeByKey.get(assetKey);
+      if (sizeBytes == null) continue;
+      const confirmed = await client.query(
+        `SELECT 1 FROM asset_reservations WHERE status='confirmed' AND asset_key=$1 AND ${scopeSql} LIMIT 1`,
+        [assetKey, scopeParam]
       );
-      if (rows.length > 0) {
-        // Already confirmed, skip
-        continue;
+      if (confirmed.rows.length > 0) continue;
+      const pending = await client.query(
+        `SELECT id FROM asset_reservations
+          WHERE status='pending' AND asset_key=$1 AND ${scopeSql}
+            AND account_id=$3 AND expires_at > NOW()
+          ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+        [assetKey, scopeParam, accountId]
+      );
+      if (pending.rows.length > 0) {
+        toConfirm.push(pending.rows[0].id);
+      } else {
+        toInsert.push({ assetKey, sizeBytes });
       }
-      // No reservation existed (legacy or direct upload) -> still account for it
-      totalSizeBytes += sizeBytes;
-      // Optionally insert a confirmed record for audit
-      try {
-        const id = crypto.randomUUID();
-        const now = new Date().toISOString();
-        await query(
-          `INSERT INTO asset_reservations (id, account_id, workspace_id, asset_key, size_bytes, status, expires_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
-          [id, accountId, workspaceId || null, assetKey, sizeBytes, 'confirmed', now, now]
-        );
-      } catch {}
-      confirmed++;
+      newTotal += sizeBytes;
     }
+
+    if (quota !== Number.MAX_SAFE_INTEGER && used + newTotal > quota) {
+      return { ok: false, confirmed: 0, totalSizeBytes: 0, quota, used, requested: newTotal };
+    }
+
+    for (const id of toConfirm) {
+      await client.query("UPDATE asset_reservations SET status='confirmed' WHERE id=$1", [id]);
+    }
+    const now = new Date().toISOString();
+    for (const item of toInsert) {
+      await client.query(
+        `INSERT INTO asset_reservations (id, account_id, workspace_id, asset_key, size_bytes, status, expires_at, created_at)
+         VALUES ($1,$2,$3,$4,$5,'confirmed',$6,$6)`,
+        [crypto.randomUUID(), accountId, ws, item.assetKey, item.sizeBytes, now]
+      );
+    }
+    if (newTotal > 0) {
+      if (ws) {
+        await client.query('UPDATE workspaces SET storage_used_bytes = storage_used_bytes + $1 WHERE id = $2', [newTotal, ws]);
+      } else {
+        await client.query('UPDATE subscriptions SET storage_used_bytes = storage_used_bytes + $1 WHERE account_id = $2', [newTotal, accountId]);
+      }
+    }
+    return { ok: true, confirmed: toConfirm.length + toInsert.length, totalSizeBytes: newTotal };
+  });
+}
+
+function reservationObjectKey(row) {
+  const r2 = require('../services/r2');
+  const { decodeAssetKey } = require('../routes/assets-shared');
+  const decoded = decodeAssetKey(row.asset_key);
+  if (row.workspace_id && decoded?.hashed && decoded.workspaceId === row.workspace_id) {
+    return r2.sharedAssetKey(row.workspace_id, row.asset_key);
   }
-  return { confirmed, totalSizeBytes };
+  return r2.assetKey(row.account_id, row.asset_key);
 }
 
 /**
- * Reap expired pending reservations. Returns deleted count.
- * R2 orphan handling: lazy — blobs uploaded via presign but never confirmed remain in R2 until
- * lifecycle expiry or manual GC. We log the orphan keys for observability; no immediate delete
- * to avoid racing with in-flight uploads near TTL boundary.
+ * Reap expired pending reservations. Returns rows processed.
+ * For an abandoned presign upload with no confirmed/active reservation in the
+ * same scope, delete the R2 object too (DeleteObject is free on R2). This
+ * closes the quota-cycling hole where a user reserves, uploads directly to R2,
+ * never confirms, waits for expiry, and repeats. Uses the pending-expiry index;
+ * never lists the bucket.
  */
 async function reapExpiredReservations() {
-  // Log orphans before delete (best-effort)
-  try {
-    const { rows } = await query(`SELECT asset_key, account_id FROM asset_reservations WHERE status='pending' AND expires_at <= NOW() LIMIT 100`);
-    if (rows.length > 0) {
-      console.log(`[asset-reservations] reaping ${rows.length} expired pending reservations (lazy R2 orphan — blobs remain until lifecycle/manual cleanup)`);
-      for (const r of rows.slice(0, 5)) {
-        console.log(`[asset-reservations] orphan: account=${r.account_id} key=${r.asset_key}`);
-      }
-      if (rows.length === 100) console.log('[asset-reservations] ...more expired rows truncated from log');
+  const r2 = require('../services/r2');
+  const { rows } = await query(
+    `SELECT id, account_id, workspace_id, asset_key
+       FROM asset_reservations
+      WHERE status='pending'
+        AND expires_at <= NOW() - ($1 || ' seconds')::interval
+      ORDER BY expires_at ASC
+      LIMIT 200`,
+    [String(PENDING_REAP_GRACE_SECONDS)]
+  );
+  let processed = 0;
+  for (const row of rows) {
+    try {
+      const outcome = await transaction(async (client) => {
+        // Same advisory lock confirmReservations takes: a confirm either wins
+        // and is visible here (so we skip deletion), or waits until the reaper
+        // has deleted the expired object/row.
+        await advisoryLock(client, row.account_id);
+        const locked = await client.query(
+          `SELECT id, account_id, workspace_id, asset_key
+             FROM asset_reservations
+            WHERE id = $1 AND status = 'pending'
+              AND expires_at <= NOW() - ($2 || ' seconds')::interval
+            FOR UPDATE`,
+          [row.id, String(PENDING_REAP_GRACE_SECONDS)]
+        );
+        if (locked.rows.length === 0) return 'gone';
+        const current = locked.rows[0];
+        const active = await client.query(
+          `SELECT 1 FROM asset_reservations
+            WHERE id <> $1 AND asset_key = $2
+              AND (status = 'confirmed'
+                   OR (status = 'pending' AND expires_at > NOW() - ($3 || ' seconds')::interval))
+              AND (($4::text IS NOT NULL AND workspace_id = $4)
+                   OR ($4::text IS NULL AND account_id = $5 AND workspace_id IS NULL))
+            LIMIT 1`,
+          [current.id, current.asset_key, String(PENDING_REAP_GRACE_SECONDS), current.workspace_id, current.account_id]
+        );
+        if (active.rows.length === 0 && typeof r2.del === 'function') {
+          try {
+            await r2.del(reservationObjectKey(current));
+          } catch (err) {
+            console.warn(`[asset-reservations] orphan delete failed for ${current.asset_key}:`, err?.message);
+            // Keep the reservation row so the next sweep retries the delete;
+            // dropping it would orphan the object forever and reopen cycling.
+            return 'retry';
+          }
+        }
+        await client.query('DELETE FROM asset_reservations WHERE id = $1', [current.id]);
+        return 'deleted';
+      });
+      if (outcome === 'deleted') processed++;
+    } catch (err) {
+      console.warn('[asset-reservations] reap row failed:', err?.message);
     }
-  } catch {}
-  const result = await query(`DELETE FROM asset_reservations WHERE status='pending' AND expires_at <= NOW()`);
-  return result.rowCount ?? 0;
+  }
+  return processed;
 }
 
 module.exports = {
   RESERVATION_TTL_SECONDS,
+  PENDING_REAP_GRACE_SECONDS,
   ASSET_RESERVATION_ADVISORY_KEY,
   hashAccountId,
   reserveForPresign,

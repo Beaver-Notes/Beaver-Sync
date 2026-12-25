@@ -62,9 +62,51 @@ async function workspaceFromKeys(userId, assets) {
     const decoded = decodeAssetKey(item?.key);
     if (!decoded?.hashed || !decoded.workspaceId) continue;
     const member = await WorkspaceMember.findOne({ workspaceId: decoded.workspaceId, accountId: userId }).lean();
-    if (member) return decoded.workspaceId;
+    if (member && ['owner', 'editor'].includes(member.role)) return decoded.workspaceId;
   }
   return null;
+}
+
+// The confirmed ledger doubles as the asset manifest served by GET /assets.
+// Every successful upload must land a row here (account-scoped rows carry a
+// NULL workspace_id), otherwise the object exists in R2 but no listing shows
+// it. Idempotent so re-uploads and presign confirmations do not pile up rows.
+// `touch` marks a content replacement: created_at advances monotonically so
+// peers see a newer manifest version and re-download the new bytes.
+function reservationVersion(row) {
+  const ms = new Date(row.created_at).getTime();
+  return Number.isFinite(ms) ? ms : Date.now();
+}
+
+async function recordAssetReservation(accountId, workspaceId, assetKey, sizeBytes, options = {}) {
+  const ws = workspaceId ?? null;
+  const existing = await query(
+    `SELECT id, created_at FROM asset_reservations
+      WHERE status = 'confirmed' AND asset_key = $1
+        AND (workspace_id = $2 OR ($2 IS NULL AND account_id = $3 AND workspace_id IS NULL))
+      ORDER BY created_at DESC LIMIT 1`,
+    [assetKey, ws, accountId]
+  );
+  if (existing.rows.length > 0) {
+    const row = existing.rows[0];
+    if (!options.touch) return { version: reservationVersion(row), created: false };
+    const updated = await query(
+      `UPDATE asset_reservations
+          SET size_bytes = $1,
+              created_at = GREATEST(clock_timestamp(), created_at + interval '1 millisecond')
+        WHERE id = $2
+        RETURNING created_at`,
+      [sizeBytes, row.id]
+    );
+    return { version: reservationVersion(updated.rows[0] || row), created: false, touched: true };
+  }
+  const inserted = await query(
+    `INSERT INTO asset_reservations (id, account_id, workspace_id, asset_key, size_bytes, status, expires_at, created_at)
+     VALUES ($1,$2,$3,$4,$5,'confirmed',clock_timestamp(),clock_timestamp())
+     RETURNING created_at`,
+    [crypto.randomUUID(), accountId, ws, assetKey, sizeBytes]
+  );
+  return { version: reservationVersion(inserted.rows[0]), created: true };
 }
 
 // Shared per-asset upload pipeline used by /batch and /seed-batch.
@@ -100,11 +142,42 @@ async function storeAssetBatch(req, assets) {
     try {
       await r2.put(r2Key, body, 'application/octet-stream', { ifNoneMatch: true });
     } catch (err) {
-      if (err && (err.name === 'PreconditionFailed' || err.$metadata?.httpStatusCode === 412)) {
-        results[index] = { key: assetKey, status: 'already_exists', sizeBytes: body.length };
+      if (!(err && (err.name === 'PreconditionFailed' || err.$metadata?.httpStatusCode === 412))) {
+        results[index] = { key: assetKey, status: 'error', error: err.message };
         return;
       }
-      results[index] = { key: assetKey, status: 'error', error: err.message };
+      // Same key, possibly different bytes (two devices attached different
+      // content under the same filename). Identical bytes are a retry; newer
+      // bytes replace the object so the manifest version advances and peers
+      // re-download instead of silently keeping the first upload.
+      let existingSize;
+      try {
+        existingSize = (await r2.stat(r2Key))?.sizeBytes ?? 0;
+      } catch { existingSize = 0; }
+      if (existingSize === body.length) {
+        let current;
+        try {
+          current = await r2.get(r2Key);
+        } catch (getErr) {
+          results[index] = { key: assetKey, status: 'error', error: getErr.message };
+          return;
+        }
+        if (current && current.equals(body)) {
+          results[index] = { key: assetKey, status: 'already_exists', sizeBytes: current.length };
+          return;
+        }
+        existingSize = current ? current.length : existingSize;
+      }
+      try {
+        await r2.put(r2Key, body, 'application/octet-stream');
+      } catch (putErr) {
+        results[index] = { key: assetKey, status: 'error', error: putErr.message };
+        return;
+      }
+      const delta = body.length - existingSize;
+      if (workspaceId) uploadedBytesWorkspace += delta;
+      else uploadedBytesAccount += delta;
+      results[index] = { key: assetKey, status: 'updated', sizeBytes: body.length };
       return;
     }
 
@@ -128,29 +201,26 @@ async function storeAssetBatch(req, assets) {
   }
   await Promise.all(workers);
 
-  if (uploadedBytesAccount > 0) {
+  if (uploadedBytesAccount !== 0) {
     await Subscription.updateOne(
       { accountId: req.userId },
       { $inc: { storageUsedBytes: uploadedBytesAccount } }
     );
   }
-  if (uploadedBytesWorkspace > 0) {
+  if (uploadedBytesWorkspace !== 0) {
     await Workspace.updateOne(
       { _id: workspaceId },
       { $inc: { storageUsedBytes: uploadedBytesWorkspace } }
     );
-    // Record which ledger credited each asset, so a later delete debits the
-    // same one. Without this the delete falls back to the account ledger (the
-    // /assets/batch path creates no presign reservation).
-    const now = new Date().toISOString();
-    for (const r of results) {
-      if (!r || r.status !== 'uploaded') continue;
-      await query(
-        `INSERT INTO asset_reservations (id, account_id, workspace_id, asset_key, size_bytes, status, expires_at, created_at)
-         VALUES ($1,$2,$3,$4,$5,'confirmed',$6,$7)`,
-        [crypto.randomUUID(), req.userId, workspaceId, r.key, r.sizeBytes, now, now]
-      );
-    }
+  }
+  // Record which ledger credited each asset (and its manifest entry), so a
+  // later delete debits the same one and GET /assets can list it without R2.
+  for (const r of results) {
+    if (!r || (r.status !== 'uploaded' && r.status !== 'updated' && r.status !== 'already_exists')) continue;
+    const recorded = await recordAssetReservation(
+      req.userId, workspaceId, r.key, r.sizeBytes ?? 0, { touch: r.status === 'updated' }
+    );
+    if (recorded?.version) r.version = recorded.version;
   }
 
   return results;
@@ -365,6 +435,8 @@ module.exports = {
   isValidAssetKey,
   ASSET_UPLOAD_CONCURRENCY,
   storeAssetBatch,
+  workspaceFromKeys,
+  recordAssetReservation,
   ledgerWorkspaceForAsset,
   creditAssetStorage,
   debitAssetStorage,

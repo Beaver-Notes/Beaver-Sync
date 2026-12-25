@@ -11,6 +11,7 @@ const {
   ledgerWorkspaceForAsset,
   creditAssetStorage,
   debitAssetStorage,
+  recordAssetReservation,
 } = require('./assets-shared');
 
 // These bypass session auth — the HMAC token IS the authorization.
@@ -178,6 +179,7 @@ async function registerAssetProxyRoutes(app) {
     } else if (delta < 0) {
       await debitAssetStorage(userId, meterWorkspace ?? await ledgerWorkspaceForAsset(userId, key), -delta);
     }
+    await recordAssetReservation(userId, meterWorkspace, key, body.length, { touch: Boolean(existingBefore) });
 
     return reply.status(201).send({ assetKey: key, sizeBytes: body.length });
   });
